@@ -1,10 +1,15 @@
 package com.pulseplay.studio.data
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -51,6 +56,9 @@ class StorageManager(context: Context) {
 
     fun scanTracks(excludedFolders: Set<String> = emptySet(), hideShort: Boolean = false): List<LocalTrack> {
         val tracks = mutableListOf<LocalTrack>()
+        val seenPaths = mutableSetOf<String>()
+
+        // 1. Scan app's own Music/ folder
         audioDir.walkTopDown().filter { it.isFile && it.extension.lowercase() in audioExtensions }.forEach { file ->
             val album = file.parentFile?.let { parent ->
                 if (parent == audioDir) "Singles" else parent.name
@@ -61,6 +69,7 @@ class StorageManager(context: Context) {
 
             val (artist, title) = parseName(file.nameWithoutExtension)
             val thumb = findThumbnailFor(file)
+            seenPaths.add(file.absolutePath)
             tracks.add(
                 LocalTrack(
                     id = file.absolutePath,
@@ -77,6 +86,79 @@ class StorageManager(context: Context) {
                 )
             )
         }
+
+        // 2. Scan device-wide storage via MediaStore (Download/, Music/, Seal/, etc.)
+        val hasReadPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+        if (hasReadPermission) {
+            val projection = arrayOf(
+                MediaStore.Audio.Media.DATA,
+                MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
+                MediaStore.Audio.Media.ALBUM,
+                MediaStore.Audio.Media.SIZE,
+                MediaStore.Audio.Media.DATE_MODIFIED,
+                MediaStore.Audio.Media.DURATION
+            )
+            try {
+                appContext.contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    "${MediaStore.Audio.Media.IS_MUSIC} != 0",
+                    null,
+                    "${MediaStore.Audio.Media.DATE_MODIFIED} DESC"
+                )?.use { cursor ->
+                    val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+                    val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                    val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                    val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                    val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
+                    val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+
+                    while (cursor.moveToNext()) {
+                        val path = cursor.getString(dataCol) ?: continue
+                        if (path in seenPaths) continue
+                        val file = File(path)
+                        if (!file.exists() || !file.isFile) continue
+                        if (file.extension.lowercase() !in audioExtensions) continue
+                        val durMs = cursor.getLong(durCol)
+                        val size = cursor.getLong(sizeCol)
+                        if (hideShort && (durMs in 1..29_999L || size < 350_000L)) continue
+
+                        val folderName = file.parentFile?.name ?: "Storage"
+                        if (folderName in excludedFolders) continue
+
+                        val rawTitle = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
+                        val rawArtist = cursor.getString(artistCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Device Audio"
+                        val rawAlbum = cursor.getString(albumCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: folderName
+
+                        seenPaths.add(path)
+                        tracks.add(
+                            LocalTrack(
+                                id = path,
+                                title = rawTitle,
+                                artist = rawArtist,
+                                path = path,
+                                format = file.extension.uppercase(),
+                                sizeBytes = if (size > 0) size else file.length(),
+                                isVideo = false,
+                                addedAt = cursor.getLong(dateCol) * 1000L,
+                                thumbnailPath = findThumbnailFor(file),
+                                folderLabel = folderName,
+                                albumName = rawAlbum
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 3. Scan app's own Videos/ folder
         videoDir.walkTopDown().filter { it.isFile && it.extension.lowercase() in videoExtensions }.forEach { file ->
             val album = file.parentFile?.let { parent ->
                 if (parent == videoDir) "Videos" else parent.name

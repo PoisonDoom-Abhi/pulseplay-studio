@@ -270,28 +270,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _statusMessage.value = null
     }
 
-    fun importAudioUri(uri: Uri) {
+    fun importAudioUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val cr = getApplication<Application>().contentResolver
-                var displayName = "imported_${System.currentTimeMillis()}.mp3"
-                cr.query(uri, null, null, null, null)?.use { cursor ->
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (cursor.moveToFirst() && idx >= 0) {
-                        displayName = cursor.getString(idx) ?: displayName
+            val cr = getApplication<Application>().contentResolver
+            var count = 0
+            for (uri in uris) {
+                try {
+                    var displayName = "imported_${System.currentTimeMillis()}_$count.mp3"
+                    cr.query(uri, null, null, null, null)?.use { cursor ->
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (cursor.moveToFirst() && idx >= 0) {
+                            displayName = cursor.getString(idx) ?: displayName
+                        }
                     }
-                }
-                val dest = File(storage.audioDir, displayName)
-                cr.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dest).use { output ->
-                        input.copyTo(output)
+                    val dest = File(storage.audioDir, displayName)
+                    cr.openInputStream(uri)?.use { input ->
+                        FileOutputStream(dest).use { output ->
+                            input.copyTo(output)
+                        }
                     }
+                    count++
+                } catch (_: Exception) {
                 }
-                refreshLibrary()
-                _statusMessage.value = "Imported $displayName"
-            } catch (e: Exception) {
-                _statusMessage.value = "Import failed: ${e.message}"
             }
+            refreshLibrary()
+            _statusMessage.value = "Imported $count song${if (count == 1) "" else "s"}!"
         }
     }
 
@@ -317,16 +321,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val currentSettings = _settings.value
         viewModelScope.launch(Dispatchers.IO) {
             val result = downloader.download(
+                processId = jobId,
                 url = trimmed,
                 mode = mode,
                 audioFormat = audioFormat,
                 videoQuality = videoQuality,
                 includePlaylist = includePlaylist,
                 downloadThumbnails = currentSettings.downloadThumbnails,
-                fastAndroidClient = currentSettings.fastAndroidClient
-            ) { pct, detail ->
-                updateJob(jobId, persist = false) { it.copy(status = "downloading", progress = pct, detail = detail) }
-            }
+                fastAndroidClient = currentSettings.fastAndroidClient,
+                onProgress = { pct, detail ->
+                    updateJob(jobId, persist = false) { it.copy(status = "downloading", progress = pct, detail = detail) }
+                },
+                onItemComplete = {
+                    refreshLibrary()
+                }
+            )
 
             result.onSuccess { msg ->
                 updateJob(jobId, persist = true) { it.copy(status = "completed", progress = 100f, detail = msg, error = null) }
@@ -337,6 +346,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(status = "error", detail = "Failed", error = err.message ?: "Unknown error")
                 }
             }
+        }
+    }
+
+    fun cancelDownload(jobId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            downloader.cancel(jobId)
+            updateJob(jobId, persist = true) { it.copy(status = "error", detail = "Cancelled", error = "Cancelled by user") }
         }
     }
 

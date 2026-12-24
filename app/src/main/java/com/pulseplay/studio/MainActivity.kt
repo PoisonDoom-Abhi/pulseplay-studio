@@ -1,9 +1,11 @@
 package com.pulseplay.studio
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -226,8 +228,24 @@ fun PulsePlayStudioApp(
     }
 
     val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let { vm.importAudioUri(it) } }
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) vm.importAudioUris(uris) }
+
+    val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_AUDIO
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            vm.refreshLibrary(showToast = true)
+        }
+    }
+    LaunchedEffect(Unit) {
+        permissionLauncher.launch(audioPermission)
+    }
 
     val bgPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -381,6 +399,7 @@ fun PulsePlayStudioApp(
                             vm.startDownload(url, mode, aFmt, vQ, includePl)
                         },
                         onRetry = { vm.retryJob(it) },
+                        onCancel = { vm.cancelDownload(it) },
                         onClearHistory = { vm.clearDownloadHistory() },
                         onUpdateEngine = { vm.updateYtDlpEngine() }
                     )
@@ -390,7 +409,7 @@ fun PulsePlayStudioApp(
                         trashFiles = trashFiles,
                         duplicates = duplicates,
                         onOpenTheme = { showThemeConfigurator = true },
-                        onScanStorage = { vm.refreshLibrary(showToast = true) },
+                        onScanStorage = { permissionLauncher.launch(audioPermission) },
                         onUpdateTabs = { order, hidden -> vm.updateLibraryTabs(order, hidden) },
                         onToggleExcludedFolder = { vm.toggleExcludedFolder(it) },
                         onUpdateSettings = { vm.updateSettings(it) },
@@ -994,6 +1013,7 @@ private fun DownloadScreen(
     onConsumeUrl: () -> Unit,
     onStartDownload: (String, DownloadMode, AudioFormatOption, VideoQualityOption, Boolean) -> Unit,
     onRetry: (DownloadJob) -> Unit,
+    onCancel: (String) -> Unit,
     onClearHistory: () -> Unit,
     onUpdateEngine: () -> Unit
 ) {
@@ -1157,6 +1177,7 @@ private fun DownloadScreen(
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("${formatDate(job.createdAt)} · ${job.error ?: job.detail}", fontSize = 11.sp, color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                             if (job.status == "error") TextButton(onClick = { onRetry(job) }) { Text("Retry", color = AccentPink) }
+                            if (job.status == "downloading") TextButton(onClick = { onCancel(job.id) }) { Text("Cancel", color = Color(0xFFF87171)) }
                         }
                     }
                 }

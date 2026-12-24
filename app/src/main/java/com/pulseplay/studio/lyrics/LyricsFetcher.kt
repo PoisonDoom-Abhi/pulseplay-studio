@@ -11,59 +11,118 @@ import java.net.URLEncoder
 
 object LyricsFetcher {
 
-    private fun cleanQuery(raw: String): String {
+    private fun stripNoise(raw: String): String {
         return raw
-            .replace(Regex("""\([^)]*(?:lyrics|lyric|official|audio|video|hd|4k|nightcore|sped up|slowed|remix|mv)[^)]*\)""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\[[^\]]*(?:lyrics|lyric|official|audio|video|hd|4k|nightcore|sped up|slowed|remix|mv)[^\]]*\]""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\s*[-–|]\s*(?:lyrics|lyric video|official video|official audio).*$""", RegexOption.IGNORE_CASE), "")
+            // Strip emojis & musical note glyphs
+            .replace(Regex("""[♪♫♬♩★☆♥❤🔥⚡✨]+"""), " ")
+            // Strip leading track numbers like "01 - "
+            .replace(Regex("""^\d{1,3}\s*[-._]\s*"""), "")
+            // Strip leading "Nightcore - " / "Nightcore : "
+            .replace(Regex("""^\s*(?:nightcore|sped\s*up|slowed(?:\s*\+\s*reverb)?)\s*[-–:|]\s*""", RegexOption.IGNORE_CASE), "")
+            // Strip any parenthetical or bracketed remix/version/lyrics tags
+            .replace(Regex("""\([^)]*(?:lyric|official|audio|video|hd|4k|nightcore|sped|speed|slowed|reverb|remix|mv|hits|female|male|version|cover|bass|boosted|edit|full|prod|feat|ft\.)[^)]*\)""", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("""\[[^\]]*(?:lyric|official|audio|video|hd|4k|nightcore|sped|speed|slowed|reverb|remix|mv|hits|female|male|version|cover|bass|boosted|edit|full|prod|feat|ft\.)[^\]]*\]""", RegexOption.IGNORE_CASE), " ")
+            // Strip trailing bare descriptors like "- Lyrics", "| Official Video", "ft. X"
+            .replace(Regex("""\s*(?:[-–|]\s*)?(?:lyrics?|lyric video|official video|official audio|official music video|audio|mv|full version|female version|male version|sped up|slowed \+ reverb).*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s+(?:feat\.?|ft\.?)\s+.*$""", RegexOption.IGNORE_CASE), "")
+            // Collapse stray punctuation & spaces
+            .replace(Regex("""[|•]+"""), " ")
+            .replace(Regex("""\s+[-–]\s*$"""), "")
             .replace(Regex("""\s+"""), " ")
             .trim()
     }
 
+    private fun isGenericArtist(artist: String): Boolean {
+        val a = artist.trim().lowercase()
+        return a.isBlank() || a in setOf("unknown", "unknown artist", "pulseplay local", "device audio", "nightcore", "<unknown>")
+    }
+
     /**
-     * Fetches synced LRC lyrics (preferred) or plain lyrics from lrclib.net (free, no API key required).
+     * Multi-stage, multi-provider lyrics fetcher (100% free, zero API keys):
+     * 1. Aggressively cleans Nightcore / YouTube Music title noise.
+     * 2. Tries lrclib.net exact -> search(artist + title) -> search(title) -> search(short title).
+     * 3. Falls back to api.lyrics.ovh when lrclib.net misses.
      */
     suspend fun fetchLyrics(title: String, artist: String): String? = withContext(Dispatchers.IO) {
-        val cleanTitle = cleanQuery(title)
-        val cleanArtist = if (artist.equals("Unknown", true) || artist.equals("Unknown Artist", true) || artist.equals("PulsePlay Local", true) || artist.equals("Device Audio", true)) "" else cleanQuery(artist)
+        val cleanTitle = stripNoise(title)
+        val cleanArtist = if (isGenericArtist(artist)) "" else stripNoise(
+            artist.split(",").firstOrNull().orEmpty()
+        )
         if (cleanTitle.isBlank()) return@withContext null
 
-        // 1. Exact get endpoint
-        if (cleanArtist.isNotBlank()) {
-            try {
-                val qTitle = URLEncoder.encode(cleanTitle, "UTF-8")
-                val qArtist = URLEncoder.encode(cleanArtist, "UTF-8")
-                val body = httpGet("https://lrclib.net/api/get?track_name=$qTitle&artist_name=$qArtist")
-                if (body != null) {
-                    val json = JSONObject(body)
-                    val synced = json.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-                    val plain = json.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
-                    if (synced != null) return@withContext synced
-                    if (plain != null) return@withContext plain
-                }
-            } catch (_: Exception) {
-            }
+        // If the cleaned title still contains "Artist - Song", split it too
+        val (inferredArtist, inferredTitle) = if (cleanTitle.contains(" - ")) {
+            val parts = cleanTitle.split(Regex("""\s+-\s+"""), limit = 2)
+            parts[0].trim() to parts[1].trim()
+        } else {
+            cleanArtist to cleanTitle
         }
 
-        // 2. Fallback search endpoint
-        try {
-            val queryStr = if (cleanArtist.isNotBlank()) "$cleanArtist $cleanTitle" else cleanTitle
-            val q = URLEncoder.encode(queryStr, "UTF-8")
-            val body = httpGet("https://lrclib.net/api/search?q=$q") ?: return@withContext null
-            val arr = JSONArray(body)
-            var plainFallback: String? = null
-            for (i in 0 until arr.length().coerceAtMost(5)) {
-                val item = arr.getJSONObject(i)
-                val synced = item.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-                if (synced != null) return@withContext synced
-                if (plainFallback == null) {
-                    plainFallback = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
-                }
-            }
-            return@withContext plainFallback
-        } catch (_: Exception) {
-            null
+        val searchArtist = if (cleanArtist.isNotBlank()) cleanArtist else inferredArtist
+        val searchTitle = inferredTitle.ifBlank { cleanTitle }
+
+        // 1. lrclib.net exact match
+        if (searchArtist.isNotBlank()) {
+            tryLrclibGet(searchTitle, searchArtist)?.let { return@withContext it }
         }
+
+        // 2. lrclib.net search cascade (most specific -> broadest)
+        val queries = buildList {
+            if (searchArtist.isNotBlank()) add("$searchArtist $searchTitle")
+            add(searchTitle)
+            if (cleanTitle != searchTitle) add(cleanTitle)
+            val words = searchTitle.split(" ").filter { it.length > 1 }
+            if (words.size > 4) add(words.take(4).joinToString(" "))
+        }.distinct()
+
+        for (q in queries) {
+            tryLrclibSearch(q)?.let { return@withContext it }
+        }
+
+        // 3. Backup provider: api.lyrics.ovh
+        if (searchArtist.isNotBlank()) {
+            tryLyricsOvh(searchArtist, searchTitle)?.let { return@withContext it }
+        }
+
+        null
+    }
+
+    private fun tryLrclibGet(trackName: String, artistName: String): String? = try {
+        val t = URLEncoder.encode(trackName, "UTF-8")
+        val a = URLEncoder.encode(artistName, "UTF-8")
+        val body = httpGet("https://lrclib.net/api/get?track_name=$t&artist_name=$a") ?: return null
+        val json = JSONObject(body)
+        json.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+            ?: json.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun tryLrclibSearch(query: String): String? = try {
+        val q = URLEncoder.encode(query, "UTF-8")
+        val body = httpGet("https://lrclib.net/api/search?q=$q") ?: return null
+        val arr = JSONArray(body)
+        var plainFallback: String? = null
+        for (i in 0 until arr.length().coerceAtMost(6)) {
+            val item = arr.getJSONObject(i)
+            val synced = item.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+            if (synced != null) return synced
+            if (plainFallback == null) {
+                plainFallback = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+            }
+        }
+        plainFallback
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun tryLyricsOvh(artist: String, title: String): String? = try {
+        val a = URLEncoder.encode(artist, "UTF-8").replace("+", "%20")
+        val t = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
+        val body = httpGet("https://api.lyrics.ovh/v1/$a/$t") ?: return null
+        JSONObject(body).optString("lyrics").takeIf { it.isNotBlank() && it != "null" }
+    } catch (_: Exception) {
+        null
     }
 
     fun saveSidecarLrc(trackPath: String, lyrics: String) {
@@ -81,7 +140,7 @@ object LyricsFetcher {
             requestMethod = "GET"
             connectTimeout = 8_000
             readTimeout = 8_000
-            setRequestProperty("User-Agent", "PulsePlayStudio/5.1 (Android)")
+            setRequestProperty("User-Agent", "PulsePlayStudio/5.3 (Android)")
         }
         return try {
             if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null

@@ -14,6 +14,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.pulseplay.studio.data.*
+import com.pulseplay.studio.downloader.DownloadService
 import com.pulseplay.studio.downloader.MediaDownloader
 import com.pulseplay.studio.player.PlaybackService
 import com.pulseplay.studio.player.PulsePlayWidgetProvider
@@ -100,7 +101,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
     init {
-        _jobs.value = storage.loadDownloadHistory()
+        val savedHistory = storage.loadDownloadHistory()
+        DownloadService.seedHistory(savedHistory)
+        _jobs.value = DownloadService.jobsFlow.value.ifEmpty { savedHistory }
         // Show cached tracks INSTANTLY on app launch — zero manual rescan needed!
         _tracks.value = storage.loadCachedTracks()
         _playlists.value = storage.loadPlaylists()
@@ -112,6 +115,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refreshLibrary(showToast = false)
         connectPlayer(app)
         startProgressLoop()
+
+        viewModelScope.launch {
+            DownloadService.jobsFlow.collect { list ->
+                _jobs.value = list
+            }
+        }
+        viewModelScope.launch {
+            DownloadService.libraryRefreshSignal.collect { ts ->
+                if (ts > 0L) refreshLibrary(showToast = false)
+            }
+        }
     }
 
     private fun connectPlayer(app: Application) {
@@ -319,49 +333,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _statusMessage.value = "Paste a YouTube or playlist URL first"
             return
         }
-        val jobId = UUID.randomUUID().toString().take(8)
-        val isPl = includePlaylist && trimmed.contains("list=")
-        val label = if (isPl) "Playlist (${mode.label})" else "${mode.label} download"
-        val initialJob = DownloadJob(jobId, trimmed, label, "downloading", 0f, "Starting...", createdAt = System.currentTimeMillis())
-        _jobs.value = listOf(initialJob) + _jobs.value
-        storage.saveDownloadHistory(_jobs.value)
-
-        val currentSettings = _settings.value
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = downloader.download(
-                processId = jobId,
-                url = trimmed,
-                mode = mode,
-                audioFormat = audioFormat,
-                videoQuality = videoQuality,
-                includePlaylist = includePlaylist,
-                downloadThumbnails = currentSettings.downloadThumbnails,
-                fastAndroidClient = currentSettings.fastAndroidClient,
-                onProgress = { pct, detail ->
-                    updateJob(jobId, persist = false) { it.copy(status = "downloading", progress = pct, detail = detail) }
-                },
-                onItemComplete = {
-                    refreshLibrary()
-                }
-            )
-
-            result.onSuccess { msg ->
-                updateJob(jobId, persist = true) { it.copy(status = "completed", progress = 100f, detail = msg, error = null) }
-                refreshLibrary()
-                _statusMessage.value = "Download complete!"
-            }.onFailure { err ->
-                updateJob(jobId, persist = true) {
-                    it.copy(status = "error", detail = "Failed", error = err.message ?: "Unknown error")
-                }
-            }
-        }
+        DownloadService.start(
+            context = getApplication(),
+            url = trimmed,
+            mode = mode,
+            audioFormat = audioFormat,
+            videoQuality = videoQuality,
+            includePlaylist = includePlaylist
+        )
+        _statusMessage.value = "Downloading in background (safe to close app)"
     }
 
     fun cancelDownload(jobId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            downloader.cancel(jobId)
-            updateJob(jobId, persist = true) { it.copy(status = "error", detail = "Cancelled", error = "Cancelled by user") }
-        }
+        DownloadService.cancel(getApplication(), jobId)
     }
 
     fun retryJob(job: DownloadJob) {
@@ -377,7 +361,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearDownloadHistory() {
-        val active = _jobs.value.filter { it.status == "downloading" || it.status == "queued" }
+        DownloadService.clearFinished()
+        val active = DownloadService.jobsFlow.value
         _jobs.value = active
         storage.saveDownloadHistory(active)
         _statusMessage.value = "History cleared"

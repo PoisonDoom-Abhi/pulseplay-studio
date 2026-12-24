@@ -243,9 +243,9 @@ fun PulsePlayStudioApp(
     val deleteSenderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val track = pendingDelete?.first
-        if (result.resultCode == android.app.Activity.RESULT_OK && track != null) {
-            vm.onSystemDeleteConfirmed(track)
+        val tracksToRemove = pendingDelete?.first
+        if (result.resultCode == android.app.Activity.RESULT_OK && !tracksToRemove.isNullOrEmpty()) {
+            vm.onSystemDeleteConfirmed(tracksToRemove)
         } else {
             vm.clearPendingDelete()
         }
@@ -588,6 +588,7 @@ fun PulsePlayStudioApp(
                         onDeleteTrashPermanent = { vm.deleteTrashFilePermanently(it) },
                         onEmptyTrash = { vm.emptyTrash() },
                         onDeleteDuplicate = { vm.deleteTrackPermanently(it) },
+                        onDeleteAllDuplicates = { vm.deleteAllDuplicateExtrasPermanently() },
                         onTrashDuplicate = { vm.deleteTrack(it) },
                         onCheckForUpdates = { vm.checkForAppUpdate(silent = false) },
                         onOpenYouTubeLogin = { showYouTubeLogin = true },
@@ -864,6 +865,7 @@ private fun SettingsMenuScreen(
     onDeleteTrashPermanent: (File) -> Unit,
     onEmptyTrash: () -> Unit,
     onDeleteDuplicate: (LocalTrack) -> Unit,
+    onDeleteAllDuplicates: () -> Unit,
     onTrashDuplicate: (LocalTrack) -> Unit,
     onCheckForUpdates: () -> Unit,
     onOpenYouTubeLogin: () -> Unit,
@@ -1088,29 +1090,56 @@ private fun SettingsMenuScreen(
     }
 
     if (showDuplicatesDialog) {
+        val context = LocalContext.current
         AlertDialog(
             onDismissRequest = { showDuplicatesDialog = false },
-            title = { Text("Duplicate Songs (${duplicates.size} group${if (duplicates.size == 1) "" else "s"})") },
+            title = {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Duplicates (${duplicates.size})", fontWeight = FontWeight.Bold)
+                    if (duplicates.isNotEmpty()) {
+                        TextButton(onClick = onDeleteAllDuplicates) {
+                            Text("Delete All", color = Color(0xFFF87171), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            },
             text = {
-                if (duplicates.isEmpty()) {
-                    Text("No duplicate song titles left in your library!", color = Color(0xFF86EFAC))
-                } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(duplicates, key = { it.first().id }) { group ->
-                            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(SurfaceVariantDark).padding(10.dp)) {
-                                Text("${group.first().title} (${group.size} copies)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                group.forEach { t ->
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            "${t.folderLabel} · ${t.format} · ${formatSize(t.sizeBytes)}",
-                                            fontSize = 11.sp,
-                                            color = TextMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        TextButton(onClick = { onTrashDuplicate(t) }) { Text("Trash", fontSize = 11.sp) }
-                                        TextButton(onClick = { onDeleteDuplicate(t) }) { Text("Delete", color = Color(0xFFF87171), fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !android.os.Environment.isExternalStorageManager()) {
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    val i = Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                        data = Uri.parse("package:${context.packageName}")
+                                    }
+                                    context.startActivity(i)
+                                } catch (_: Exception) {}
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Allow direct delete (stops popups)", fontSize = 11.sp, color = AccentPink)
+                        }
+                    }
+                    if (duplicates.isEmpty()) {
+                        Text("No duplicate song titles left in your library!", color = Color(0xFF86EFAC))
+                    } else {
+                        LazyColumn(modifier = Modifier.heightIn(max = 330.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(duplicates, key = { it.first().id }) { group ->
+                                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(SurfaceVariantDark).padding(10.dp)) {
+                                    Text("${group.first().title} (${group.size} copies)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    group.forEach { t ->
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                "${t.folderLabel} · ${t.format} · ${formatSize(t.sizeBytes)}",
+                                                fontSize = 11.sp,
+                                                color = TextMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(onClick = { onTrashDuplicate(t) }) { Text("Trash", fontSize = 11.sp) }
+                                            TextButton(onClick = { onDeleteDuplicate(t) }) { Text("Delete", color = Color(0xFFF87171), fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                                        }
                                     }
                                 }
                             }

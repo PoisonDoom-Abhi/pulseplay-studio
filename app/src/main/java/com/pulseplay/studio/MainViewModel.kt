@@ -123,8 +123,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _fetchingLyrics = MutableStateFlow(false)
     val fetchingLyrics: StateFlow<Boolean> = _fetchingLyrics.asStateFlow()
 
-    private val _pendingDeleteRequest = MutableStateFlow<Pair<LocalTrack, android.content.IntentSender>?>(null)
-    val pendingDeleteRequest: StateFlow<Pair<LocalTrack, android.content.IntentSender>?> = _pendingDeleteRequest.asStateFlow()
+    private val _pendingDeleteRequest = MutableStateFlow<Pair<List<LocalTrack>, android.content.IntentSender>?>(null)
+    val pendingDeleteRequest: StateFlow<Pair<List<LocalTrack>, android.content.IntentSender>?> = _pendingDeleteRequest.asStateFlow()
 
     private val _assistantMessages = MutableStateFlow<List<AssistantMessage>>(
         listOf(
@@ -934,33 +934,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteTrackPermanently(track: LocalTrack) {
+        deleteTracksPermanentlyBatch(listOf(track))
+    }
+
+    /**
+     * Deletes one or multiple tracks permanently. On Android 11+ without All-Files Access,
+     * batches ALL remaining URIs into ONE single system confirmation popup instead of one per file!
+     */
+    fun deleteTracksPermanentlyBatch(targets: List<LocalTrack>) {
+        if (targets.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val ok = storage.deleteFromPhoneStorage(track)
-            if (ok) {
-                removeTrackLocallyAndRefresh(track)
-                _statusMessage.value = "Deleted \"${track.title}\" from phone storage"
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                // Scoped storage: trigger native Android 11+ system delete confirmation!
-                val uri = storage.getMediaStoreUriFor(track)
-                if (uri != null) {
+            val deletedNow = mutableListOf<LocalTrack>()
+            val needsSystemPermission = mutableListOf<LocalTrack>()
+
+            for (t in targets) {
+                if (storage.deleteFromPhoneStorage(t)) deletedNow.add(t)
+                else needsSystemPermission.add(t)
+            }
+
+            if (deletedNow.isNotEmpty()) {
+                val removedPaths = deletedNow.map { it.path }.toSet()
+                val remaining = _tracks.value.filterNot { it.path in removedPaths }
+                _tracks.value = remaining
+                _duplicates.value = storage.findDuplicateGroups(remaining)
+                storage.saveCachedTracks(remaining)
+                _trashFiles.value = storage.scanTrash()
+            }
+
+            if (needsSystemPermission.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val uris = needsSystemPermission.mapNotNull { storage.getMediaStoreUriFor(it) }
+                if (uris.isNotEmpty()) {
                     val sender = MediaStore.createDeleteRequest(
                         getApplication<Application>().contentResolver,
-                        listOf(uri)
+                        uris
                     ).intentSender
-                    _pendingDeleteRequest.value = track to sender
+                    _pendingDeleteRequest.value = needsSystemPermission to sender
                 } else {
-                    _statusMessage.value = "Could not delete file — try deleting in Files app"
+                    _statusMessage.value = "Could not delete ${needsSystemPermission.size} file(s)"
                 }
-            } else {
-                _statusMessage.value = "Could not delete file"
+            } else if (deletedNow.isNotEmpty()) {
+                _statusMessage.value = "Deleted ${deletedNow.size} file(s) from phone storage"
             }
         }
     }
 
-    fun onSystemDeleteConfirmed(track: LocalTrack) {
+    fun deleteAllDuplicateExtrasPermanently() {
+        val extras = _duplicates.value.flatMap { group ->
+            group.sortedByDescending { it.sizeBytes }.drop(1)
+        }
+        if (extras.isEmpty()) {
+            _statusMessage.value = "No duplicate copies to delete"
+            return
+        }
+        deleteTracksPermanentlyBatch(extras)
+    }
+
+    fun onSystemDeleteConfirmed(tracksDeleted: List<LocalTrack>) {
         _pendingDeleteRequest.value = null
-        removeTrackLocallyAndRefresh(track)
-        _statusMessage.value = "Deleted \"${track.title}\" from phone storage"
+        val removedPaths = tracksDeleted.map { it.path }.toSet()
+        val remaining = _tracks.value.filterNot { it.path in removedPaths }
+        _tracks.value = remaining
+        _duplicates.value = storage.findDuplicateGroups(remaining)
+        storage.saveCachedTracks(remaining)
+        _trashFiles.value = storage.scanTrash()
+        _statusMessage.value = "Deleted ${tracksDeleted.size} file(s) from phone storage"
     }
 
     fun clearPendingDelete() {

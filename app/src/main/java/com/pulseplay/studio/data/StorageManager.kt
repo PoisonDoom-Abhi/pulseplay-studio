@@ -408,6 +408,8 @@ class StorageManager(context: Context) {
             hideShortTracks = prefs.getBoolean("pref_hide_short", false),
             creatorAlertsEnabled = prefs.getBoolean("pref_creator_alerts", true),
             dailyPicksAlertsEnabled = prefs.getBoolean("pref_daily_alerts", true),
+            autoDownloadVideoWithAudio = prefs.getBoolean("pref_auto_dl_video", true),
+            autoFetchLyrics = prefs.getBoolean("pref_auto_fetch_lyrics", true),
             defaultSpeedMode = speed,
             excludedFolders = prefs.getStringSet("pref_excluded_folders", emptySet())?.toSet() ?: emptySet(),
             libraryTabOrder = tabOrder,
@@ -428,6 +430,8 @@ class StorageManager(context: Context) {
             .putBoolean("pref_hide_short", s.hideShortTracks)
             .putBoolean("pref_creator_alerts", s.creatorAlertsEnabled)
             .putBoolean("pref_daily_alerts", s.dailyPicksAlertsEnabled)
+            .putBoolean("pref_auto_dl_video", s.autoDownloadVideoWithAudio)
+            .putBoolean("pref_auto_fetch_lyrics", s.autoFetchLyrics)
             .putString("pref_default_speed", s.defaultSpeedMode.name)
             .putStringSet("pref_excluded_folders", s.excludedFolders)
             .putString("pref_tab_order", s.libraryTabOrder.joinToString(","))
@@ -535,6 +539,16 @@ class StorageManager(context: Context) {
         }
         prefs.edit().putString("download_history_json", arr.toString()).apply()
     }
+
+    fun saveLastPlayedState(path: String, positionMs: Long) {
+        prefs.edit()
+            .putString("last_track_path", path)
+            .putLong("last_track_pos_ms", positionMs.coerceAtLeast(0L))
+            .apply()
+    }
+
+    fun getLastPlayedState(): Pair<String?, Long> =
+        prefs.getString("last_track_path", null) to prefs.getLong("last_track_pos_ms", 0L)
 
     fun saveLastPlayed(title: String, artist: String, isPlaying: Boolean) {
         prefs.edit().putString("widget_title", title).putString("widget_artist", artist).putBoolean("widget_playing", isPlaying).apply()

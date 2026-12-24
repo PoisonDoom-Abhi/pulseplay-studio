@@ -54,8 +54,8 @@ jobs:
       - name: Publish GitHub Release for In-App Updates
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.0-b${{ steps.ver.outputs.code }}
-          name: PulsePlay Studio v5.0 (Build ${{ steps.ver.outputs.code }})
+          tag_name: v5.1-b${{ steps.ver.outputs.code }}
+          name: PulsePlay Studio v5.1 (Build ${{ steps.ver.outputs.code }})
           body: "Automatic release for in-app updates in PulsePlay Studio."
           files: dist/PulsePlayStudio.apk
           make_latest: "true"

@@ -237,6 +237,7 @@ fun PulsePlayStudioApp(
     val pendingDelete by vm.pendingDeleteRequest.collectAsState()
     val availableUpdate by vm.availableUpdate.collectAsState()
     val updateProgress by vm.updateProgress.collectAsState()
+    val readyUpdateApk by vm.readyUpdateApk.collectAsState()
 
     val deleteSenderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -560,6 +561,20 @@ fun PulsePlayStudioApp(
                 currentTab = AppTab.DOWNLOAD
             },
             onDismiss = { showNotificationsDialog = false }
+        )
+    }
+
+    readyUpdateApk?.let { (update, _) ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissReadyUpdate() },
+            title = { Text("Update Ready: ${update.tagName}") },
+            text = { Text("${update.title} has already finished downloading in the background. Tap Install Now to update cleanly in-place!") },
+            dismissButton = { TextButton(onClick = { vm.dismissReadyUpdate() }) { Text("Later") } },
+            confirmButton = {
+                Button(onClick = { vm.installReadyUpdate() }, colors = ButtonDefaults.buttonColors(containerColor = AccentPink)) {
+                    Text("Install Now", fontWeight = FontWeight.Bold)
+                }
+            }
         )
     }
 
@@ -887,6 +902,22 @@ private fun SettingsMenuScreen(
                 settings.downloadThumbnails
             ) { checked -> onUpdateSettings { it.copy(downloadThumbnails = checked) } }
         }
+        item {
+            SettingsSwitchListRow(
+                Icons.Default.Videocam,
+                "Auto-download matching video (MP4)",
+                "Saves the video too when downloading audio from the same link",
+                settings.autoDownloadVideoWithAudio
+            ) { checked -> onUpdateSettings { it.copy(autoDownloadVideoWithAudio = checked) } }
+        }
+        item {
+            SettingsSwitchListRow(
+                Icons.Default.Lyrics,
+                "Auto-fetch lyrics from web",
+                "Automatically finds synced .lrc lyrics on lrclib.net",
+                settings.autoFetchLyrics
+            ) { checked -> onUpdateSettings { it.copy(autoFetchLyrics = checked) } }
+        }
         item { SettingsRow(Icons.Default.CloudDownload, "Check for app updates", "Download & install new PulsePlay versions directly inside the app") { onCheckForUpdates() } }
         item {
             SettingsRow(
@@ -917,7 +948,7 @@ private fun SettingsMenuScreen(
         item { SettingsRow(Icons.Default.RestartAlt, "Reset listening stats", "Clear Last Played & Most Listened counts") { onResetStats() } }
         item {
             Text(
-                "App version 5.0",
+                "App version 5.1",
                 fontSize = 12.sp,
                 color = TextMuted,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
@@ -1762,7 +1793,7 @@ private fun LibraryScreen(
                     }
                     if (localVideos.isNotEmpty()) {
                         item { Text("Video Files (${localVideos.size})", fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp)) }
-                        items(localVideos, key = { "v_${it.id}" }) { t -> LocalFileRow(t, { shareTrackFile(context, t, viewOnly = true) }, { onPlayNext(t) }, { onAddToQueue(t) }, { shareTrackFile(context, t) }, { onDelete(t) }) }
+                        items(localVideos, key = { "v_${it.id}" }) { t -> LocalFileRow(t, { onPlay(t, listOf(t)) }, { onPlayNext(t) }, { onAddToQueue(t) }, { shareTrackFile(context, t) }, { onDelete(t) }) }
                     }
                 }
             }
@@ -2079,15 +2110,17 @@ private fun FullPlayerScreen(
     val repeat by vm.repeatMode.collectAsState()
     val queue by vm.queue.collectAsState()
     val lyrics by vm.currentLyrics.collectAsState()
+    val fetchingLyrics by vm.fetchingLyrics.collectAsState()
 
     var showMixDialog by remember { mutableStateOf(false) }
     var activeDrawerTab by remember { mutableStateOf<Int?>(null) }
     var editingLyrics by remember { mutableStateOf(false) }
     var lyricsDraft by remember { mutableStateOf("") }
-    var videoMode by remember { mutableStateOf(false) }
+    var videoMode by remember { mutableStateOf(track.isVideo) }
     var showVideoCaptions by remember { mutableStateOf(true) }
 
-    val matchingVideo = remember(track.path) { vm.findMatchingVideo(track) }
+    // If the track IS a standalone video file, treat itself as the video — so Song | Video switcher ALWAYS works!
+    val matchingVideo = remember(track.path) { if (track.isVideo) track else vm.findMatchingVideo(track) }
     val videoPlayer = remember(matchingVideo?.path, videoMode) {
         if (videoMode && matchingVideo != null) {
             ExoPlayer.Builder(context).build().apply {
@@ -2102,7 +2135,7 @@ private fun FullPlayerScreen(
         onDispose { videoPlayer?.release() }
     }
     LaunchedEffect(track.path) {
-        videoMode = false
+        videoMode = track.isVideo
     }
 
     // Pick a readable caption line based on playback progress when lyrics exist
@@ -2320,7 +2353,14 @@ private fun FullPlayerScreen(
                         } else {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 Text(track.title, fontSize = 13.sp, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                TextButton(onClick = { lyricsDraft = lyrics; editingLyrics = true }) { Text(if (lyrics.isBlank()) "Add Lyrics" else "Edit Lyrics", color = AccentPink) }
+                                Row {
+                                    TextButton(enabled = !fetchingLyrics, onClick = { vm.fetchLyricsForTrack(track, silent = false) }) {
+                                        Text(if (fetchingLyrics) "Searching..." else "Find Online", color = AccentPurple, fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = { lyricsDraft = lyrics; editingLyrics = true }) {
+                                        Text(if (lyrics.isBlank()) "Add" else "Edit", color = AccentPink, fontSize = 12.sp)
+                                    }
+                                }
                             }
                             if (lyrics.isBlank()) {
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

@@ -21,6 +21,7 @@ import com.pulseplay.studio.assistant.MusicAssistant
 import com.pulseplay.studio.data.*
 import com.pulseplay.studio.downloader.DownloadService
 import com.pulseplay.studio.downloader.MediaDownloader
+import com.pulseplay.studio.lyrics.LyricsFetcher
 import com.pulseplay.studio.notifications.CreatorNotifier
 import com.pulseplay.studio.notifications.CreatorUpload
 import com.pulseplay.studio.notifications.FollowedCreator
@@ -116,6 +117,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _updateProgress = MutableStateFlow<Float?>(null)
     val updateProgress: StateFlow<Float?> = _updateProgress.asStateFlow()
 
+    private val _readyUpdateApk = MutableStateFlow<Pair<AppUpdateInfo, File>?>(null)
+    val readyUpdateApk: StateFlow<Pair<AppUpdateInfo, File>?> = _readyUpdateApk.asStateFlow()
+
+    private val _fetchingLyrics = MutableStateFlow(false)
+    val fetchingLyrics: StateFlow<Boolean> = _fetchingLyrics.asStateFlow()
+
     private val _pendingDeleteRequest = MutableStateFlow<Pair<LocalTrack, android.content.IntentSender>?>(null)
     val pendingDeleteRequest: StateFlow<Pair<LocalTrack, android.content.IntentSender>?> = _pendingDeleteRequest.asStateFlow()
 
@@ -153,6 +160,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _allFolders.value = storage.scanAllFolders()
         _followedCreators.value = storage.loadFollowedCreators()
         _dailyPicks.value = MusicAssistant.generateDailyPicks(_tracks.value, _likedPaths.value, _playCounts.value)
+
+        // Restore last played song immediately so reopening the app NEVER shows an empty player!
+        val (lastPath, lastPos) = storage.getLastPlayedState()
+        if (!lastPath.isNullOrBlank()) {
+            _tracks.value.find { it.path == lastPath }?.let { restored ->
+                _currentTrack.value = restored
+                _positionMs.value = lastPos
+                _currentLyrics.value = storage.loadLyricsFor(restored.path)
+            }
+        }
+
         refreshLibrary(showToast = false)
         connectPlayer(app)
         startProgressLoop()
@@ -217,19 +235,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val t = _currentTrack.value
         val title = t?.title ?: "PulsePlay Studio"
         val artist = t?.artist ?: "Tap to open library"
+        if (t != null) {
+            storage.saveLastPlayedState(t.path, _positionMs.value)
+        }
         storage.saveLastPlayed(title, artist, _isPlaying.value)
         PulsePlayWidgetProvider.updateAllWidgets(getApplication(), title, artist, _isPlaying.value)
     }
 
     private fun startProgressLoop() {
         viewModelScope.launch {
+            var ticks = 0
             while (true) {
                 controller?.let { mc ->
                     if (mc.isPlaying || mc.duration > 0) {
-                        _positionMs.value = mc.currentPosition.coerceAtLeast(0L)
+                        val posNow = mc.currentPosition.coerceAtLeast(0L)
+                        _positionMs.value = posNow
                         _durationMs.value = mc.duration.coerceAtLeast(0L)
+                        if (ticks % 5 == 0) {
+                            _currentTrack.value?.let { storage.saveLastPlayedState(it.path, posNow) }
+                        }
                     }
                 }
+                ticks++
                 delay(400)
             }
         }
@@ -438,16 +465,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playTrack(track: LocalTrack, queueList: List<LocalTrack> = _tracks.value) {
         val mc = controller ?: return
-        val playable = queueList.filter { !it.isVideo }.ifEmpty { listOf(track) }
+        // Allow standalone video files to play directly in the player (even with no separate audio file!)
+        val playable = if (track.isVideo) {
+            listOf(track)
+        } else {
+            queueList.filter { !it.isVideo }.ifEmpty { listOf(track) }
+        }
         val startIndex = playable.indexOfFirst { it.path == track.path }.coerceAtLeast(0)
         _queue.value = playable
         mc.setMediaItems(playable.map(::toMediaItem), startIndex, 0L)
         mc.playbackParameters = PlaybackParameters(_customRate.value, _customPitch.value)
         mc.prepare()
         mc.play()
-        _currentTrack.value = playable[startIndex]
-        _currentLyrics.value = storage.loadLyricsFor(playable[startIndex].path)
-        recordAndSync(playable[startIndex])
+        val chosen = playable[startIndex]
+        _currentTrack.value = chosen
+        val existingLyrics = storage.loadLyricsFor(chosen.path)
+        _currentLyrics.value = existingLyrics
+        if (existingLyrics.isBlank() && _settings.value.autoFetchLyrics) {
+            fetchLyricsForTrack(chosen, silent = true)
+        }
+        recordAndSync(chosen)
+    }
+
+    fun fetchLyricsForTrack(track: LocalTrack, silent: Boolean = false) {
+        if (_fetchingLyrics.value) return
+        _fetchingLyrics.value = true
+        viewModelScope.launch {
+            val found = LyricsFetcher.fetchLyrics(track.title, track.artist)
+            _fetchingLyrics.value = false
+            if (!found.isNullOrBlank()) {
+                storage.saveLyricsFor(track.path, found)
+                LyricsFetcher.saveSidecarLrc(track.path, found)
+                if (_currentTrack.value?.path == track.path) {
+                    _currentLyrics.value = found
+                }
+                if (!silent) _statusMessage.value = "Lyrics downloaded!"
+            } else if (!silent) {
+                _statusMessage.value = "No lyrics found online for \"${track.title}\""
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        val mc = controller ?: return
+        val cur = _currentTrack.value
+        if (mc.mediaItemCount == 0 && cur != null) {
+            // Resume restored last-played song directly from saved position!
+            val resumePos = _positionMs.value
+            _queue.value = listOf(cur)
+            mc.setMediaItems(listOf(toMediaItem(cur)), 0, resumePos)
+            mc.playbackParameters = PlaybackParameters(_customRate.value, _customPitch.value)
+            mc.prepare()
+            mc.play()
+            return
+        }
+        if (mc.isPlaying) mc.pause() else mc.play()
     }
 
     private fun recordAndSync(track: LocalTrack) {
@@ -531,11 +603,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _queue.value = emptyList()
         }
         _statusMessage.value = "Up next queue cleared"
-    }
-
-    fun togglePlayPause() {
-        val mc = controller ?: return
-        if (mc.isPlaying) mc.pause() else mc.play()
     }
 
     fun next() { controller?.seekToNextMediaItem() }
@@ -865,15 +932,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pInfo.longVersionCode.toInt()
                 else @Suppress("DEPRECATION") pInfo.versionCode
             } catch (_: Exception) {
-                44
+                53
             }
             val update = AppUpdater.checkForUpdate(currentCode)
             if (update != null) {
-                _availableUpdate.value = update
+                if (silent) {
+                    // Automatically download the update APK in the background!
+                    _statusMessage.value = "Downloading update ${update.tagName} in background..."
+                    val apk = AppUpdater.downloadApk(app, update.apkUrl) { pct ->
+                        _updateProgress.value = pct
+                    }
+                    _updateProgress.value = null
+                    if (apk != null) {
+                        _readyUpdateApk.value = update to apk
+                        _statusMessage.value = "Update ${update.tagName} ready — tap Install!"
+                    }
+                } else {
+                    _availableUpdate.value = update
+                }
             } else if (!silent) {
                 _statusMessage.value = "You're already on the latest version!"
             }
         }
+    }
+
+    fun installReadyUpdate() {
+        val pair = _readyUpdateApk.value ?: return
+        _readyUpdateApk.value = null
+        AppUpdater.installApk(getApplication(), pair.second)
+    }
+
+    fun dismissReadyUpdate() {
+        _readyUpdateApk.value = null
     }
 
     fun dismissUpdate() {

@@ -12,6 +12,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.pulseplay.studio.MainActivity
 import com.pulseplay.studio.data.*
+import com.pulseplay.studio.lyrics.LyricsFetcher
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -93,12 +94,51 @@ class DownloadService : Service() {
                     )
 
                     result.onSuccess { msg ->
+                        // 1. Auto-fetch web lyrics for newly downloaded audio tracks
+                        if (settings.autoFetchLyrics) {
+                            val updatedTracks = storage.scanTracks(settings.excludedFolders, settings.hideShortTracks)
+                            updatedTracks.filter { !it.isVideo }.take(10).forEach { t ->
+                                if (storage.loadLyricsFor(t.path).isBlank()) {
+                                    val found = LyricsFetcher.fetchLyrics(t.title, t.artist)
+                                    if (!found.isNullOrBlank()) {
+                                        storage.saveLyricsFor(t.path, found)
+                                        LyricsFetcher.saveSidecarLrc(t.path, found)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Automatically download companion MP4 video from the same link (when downloading Audio!)
+                        var finalMsg = msg
+                        if (mode == DownloadMode.AUDIO && settings.autoDownloadVideoWithAudio) {
+                            updateJob(jobId, persist = false) {
+                                it.copy(status = "downloading", progress = 92f, detail = "Fetching matching video...")
+                            }
+                            nm.notify(NOTIF_ID, buildNotification(label, "Fetching matching video...", 92, true, jobId))
+                            val vidRes = downloader.download(
+                                processId = "${jobId}_vid",
+                                url = url,
+                                mode = DownloadMode.VIDEO,
+                                audioFormat = audioFmt,
+                                videoQuality = VideoQualityOption.Q720,
+                                includePlaylist = includePlaylist,
+                                downloadThumbnails = false,
+                                fastAndroidClient = settings.fastAndroidClient,
+                                onProgress = { pct, detail ->
+                                    nm.notify(NOTIF_ID, buildNotification("Companion video", detail, pct.toInt(), true, jobId))
+                                }
+                            )
+                            if (vidRes.isSuccess) {
+                                finalMsg = "$msg + video"
+                            }
+                        }
+
                         updateJob(jobId, persist = true) {
-                            it.copy(status = "completed", progress = 100f, detail = msg, error = null)
+                            it.copy(status = "completed", progress = 100f, detail = finalMsg, error = null)
                         }
                         storage.scanTracks(settings.excludedFolders, settings.hideShortTracks)
                         _libraryRefreshSignal.value = System.currentTimeMillis()
-                        nm.notify(NOTIF_ID + 1, buildNotification("Download complete", msg, 100, false))
+                        nm.notify(NOTIF_ID + 1, buildNotification("Download complete", finalMsg, 100, false))
                     }.onFailure { err ->
                         val msg = err.message ?: "Download failed"
                         updateJob(jobId, persist = true) {

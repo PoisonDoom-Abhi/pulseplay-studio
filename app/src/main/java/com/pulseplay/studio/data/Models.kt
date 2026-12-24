@@ -110,6 +110,8 @@ data class AppSettings(
     val hideShortTracks: Boolean = false,
     val creatorAlertsEnabled: Boolean = true,
     val dailyPicksAlertsEnabled: Boolean = true,
+    val autoDownloadVideoWithAudio: Boolean = true,
+    val autoFetchLyrics: Boolean = true,
     val defaultSpeedMode: SpeedMode = SpeedMode.NORMAL,
     val excludedFolders: Set<String> = emptySet(),
     val libraryTabOrder: List<String> = LibrarySubTab.entries.map { it.id },

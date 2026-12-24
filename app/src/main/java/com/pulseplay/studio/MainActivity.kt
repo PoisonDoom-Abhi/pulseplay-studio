@@ -465,6 +465,11 @@ fun PulsePlayStudioApp(
                         onAsk = { vm.askAssistant(it) },
                         onAutoSortGenre = { vm.autoCreateGenrePlaylists() },
                         onAutoSortArtist = { vm.autoCreateArtistPlaylists() },
+                        onDeleteAllPlaylists = { vm.deleteAllPlaylists() },
+                        onDeleteArtistPlaylists = { vm.deletePlaylistsWithPrefix("Artist ·", "Artist") },
+                        onDeleteGenrePlaylists = { vm.deletePlaylistsWithPrefix("Genre ·", "Genre") },
+                        onMergeArtists = { vm.mergeDuplicateArtists() },
+                        onCleanDuplicates = { vm.cleanDuplicateSongs() },
                         onPlayTrack = { t, list -> vm.playTrack(t, list) },
                         onAddToQueue = { vm.addToQueue(it) }
                     )
@@ -948,7 +953,7 @@ private fun SettingsMenuScreen(
         item { SettingsRow(Icons.Default.RestartAlt, "Reset listening stats", "Clear Last Played & Most Listened counts") { onResetStats() } }
         item {
             Text(
-                "App version 5.1",
+                "App version 5.2",
                 fontSize = 12.sp,
                 color = TextMuted,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),

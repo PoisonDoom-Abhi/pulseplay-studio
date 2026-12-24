@@ -738,11 +738,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val reply = MusicAssistant.replyToPrompt(
             prompt = trimmed,
             tracks = _tracks.value,
+            playlists = _playlists.value,
             likedPaths = _likedPaths.value,
             playCounts = _playCounts.value,
             duplicateCount = _duplicates.value.size
         )
         _assistantMessages.value = _assistantMessages.value + userMsg + reply
+    }
+
+    fun deleteAllPlaylists() {
+        viewModelScope.launch(Dispatchers.IO) {
+            storage.savePlaylists(emptyList())
+            _playlists.value = emptyList()
+            _statusMessage.value = "All playlists deleted (song files kept safe)"
+        }
+    }
+
+    fun deletePlaylistsWithPrefix(prefix: String, label: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val remaining = _playlists.value.filterNot { it.name.startsWith(prefix) }
+            storage.savePlaylists(remaining)
+            _playlists.value = remaining
+            _statusMessage.value = "Deleted all $label playlists"
+        }
+    }
+
+    fun mergeDuplicateArtists() {
+        viewModelScope.launch(Dispatchers.IO) {
+            // Remove all old unmerged "Artist · ..." playlists and rebuild cleanly using canonicalArtistName!
+            val nonArtist = _playlists.value.filterNot { it.name.startsWith("Artist ·") }.toMutableList()
+            val groups = MusicAssistant.groupByArtist(_tracks.value)
+            groups.entries.sortedByDescending { it.value.size }.forEach { (artist, list) ->
+                if (list.isNotEmpty() && artist != "Device Audio") {
+                    nonArtist.add(
+                        UserPlaylist(
+                            id = java.util.UUID.randomUUID().toString(),
+                            name = "Artist · $artist",
+                            trackPaths = list.map { it.path }.distinct()
+                        )
+                    )
+                }
+            }
+            storage.savePlaylists(nonArtist)
+            _playlists.value = nonArtist
+            _statusMessage.value = "Merged artists into ${groups.size} clean playlist(s)!"
+        }
+    }
+
+    fun cleanDuplicateSongs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val groups = storage.findDuplicateGroups(_tracks.value)
+            var trashed = 0
+            groups.forEach { list ->
+                // Keep largest file (highest quality), move the rest to Trash
+                val extras = list.sortedByDescending { it.sizeBytes }.drop(1)
+                extras.forEach { t ->
+                    if (storage.moveToTrash(t)) trashed++
+                }
+            }
+            refreshLibrary(showToast = false)
+            _statusMessage.value = "Moved $trashed duplicate copy/copies to Trash!"
+        }
     }
 
     fun autoCreateGenrePlaylists() {
@@ -768,25 +824,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun autoCreateArtistPlaylists() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val groups = MusicAssistant.groupByArtist(_tracks.value).filter { it.value.size >= 2 || it.key != "Device Audio" }
-            val current = storage.loadPlaylists().toMutableList()
-            var createdCount = 0
-            groups.forEach { (artist, list) ->
-                if (list.isEmpty()) return@forEach
-                val name = "Artist · $artist"
-                val existingIdx = current.indexOfFirst { it.name == name }
-                if (existingIdx >= 0) {
-                    current[existingIdx] = current[existingIdx].copy(trackPaths = list.map { it.path })
-                } else {
-                    current.add(0, UserPlaylist(id = java.util.UUID.randomUUID().toString(), name = name, trackPaths = list.map { it.path }))
-                    createdCount++
-                }
-            }
-            storage.savePlaylists(current)
-            _playlists.value = current
-            _statusMessage.value = "Organized ${groups.size} artist playlist(s) ($createdCount new)!"
-        }
+        mergeDuplicateArtists()
     }
 
     // --- Creator / Artist Update Notifications ---

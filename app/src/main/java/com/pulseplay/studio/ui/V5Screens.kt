@@ -43,6 +43,11 @@ fun AssistantScreen(
     onAsk: (String) -> Unit,
     onAutoSortGenre: () -> Unit,
     onAutoSortArtist: () -> Unit,
+    onDeleteAllPlaylists: () -> Unit,
+    onDeleteArtistPlaylists: () -> Unit,
+    onDeleteGenrePlaylists: () -> Unit,
+    onMergeArtists: () -> Unit,
+    onCleanDuplicates: () -> Unit,
     onPlayTrack: (LocalTrack, List<LocalTrack>) -> Unit,
     onAddToQueue: (LocalTrack) -> Unit
 ) {
@@ -104,9 +109,19 @@ fun AssistantScreen(
                         leadingIcon = { Icon(Icons.Default.Person, null, tint = AccentPurple, modifier = Modifier.size(16.dp)) }
                     )
                     AssistChip(
-                        onClick = { onAsk("Recommend songs") },
-                        label = { Text("Recommend") },
-                        leadingIcon = { Icon(Icons.Default.AutoAwesome, null, tint = AccentPink, modifier = Modifier.size(16.dp)) }
+                        onClick = onMergeArtists,
+                        label = { Text("Merge Artists") },
+                        leadingIcon = { Icon(Icons.Default.Merge, null, tint = AccentPink, modifier = Modifier.size(16.dp)) }
+                    )
+                    AssistChip(
+                        onClick = { onAsk("delete playlists") },
+                        label = { Text("Delete Playlists") },
+                        leadingIcon = { Icon(Icons.Default.DeleteSweep, null, tint = Color(0xFFF87171), modifier = Modifier.size(16.dp)) }
+                    )
+                    AssistChip(
+                        onClick = { onAsk("clean duplicates") },
+                        label = { Text("Clean Duplicates") },
+                        leadingIcon = { Icon(Icons.Default.CleaningServices, null, tint = AccentPurple, modifier = Modifier.size(16.dp)) }
                     )
                     AssistChip(
                         onClick = { onAsk("Library stats") },
@@ -140,6 +155,11 @@ fun AssistantScreen(
                                     when (msg.actionType) {
                                         "sort_genre" -> onAutoSortGenre()
                                         "sort_artist" -> onAutoSortArtist()
+                                        "merge_artists" -> onMergeArtists()
+                                        "delete_all_playlists" -> onDeleteAllPlaylists()
+                                        "delete_artist_playlists" -> onDeleteArtistPlaylists()
+                                        "delete_genre_playlists" -> onDeleteGenrePlaylists()
+                                        "clean_duplicates" -> onCleanDuplicates()
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentPink),

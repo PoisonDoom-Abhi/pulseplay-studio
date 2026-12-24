@@ -16,6 +16,8 @@ class MediaDownloader(
     private val mediaExts = setOf("mp3", "m4a", "wav", "flac", "opus", "ogg", "mp4", "mkv", "webm")
     private val cookiesFile: File
         get() = File(context.filesDir, "yt_cookies.txt")
+    private val archiveFile: File
+        get() = File(context.filesDir, "downloaded_archive.txt")
 
     @Volatile
     private var updatedNightlyThisSession = false
@@ -185,7 +187,9 @@ class MediaDownloader(
             request.addOption("--no-mtime")
             request.addOption("--retries", "3")
             request.addOption("--fragment-retries", "3")
-            request.addOption("--force-overwrites")
+            // Automatically ignore already-downloaded songs (by video ID & filename!)
+            request.addOption("--download-archive", archiveFile.absolutePath)
+            request.addOption("--no-overwrites")
 
             if (downloadThumbnails && strategy.allowThumb) {
                 request.addOption("--write-thumbnail")
@@ -256,8 +260,8 @@ class MediaDownloader(
                 }
 
                 val added = (countMediaFiles(outDir) - beforeCount).coerceAtLeast(0)
-                if (added > 0) Result.success("Saved $added file(s) to ${outDir.name}/")
-                else Result.success("Finished (${outDir.name}/)")
+                if (added > 0) Result.success("Saved $added new file(s) to ${outDir.name}/ (duplicates skipped)")
+                else Result.success("Already downloaded — duplicates skipped (${outDir.name}/)")
             } catch (e: Exception) {
                 val added = (countMediaFiles(outDir) - beforeCount).coerceAtLeast(0)
                 if (added > 0) {

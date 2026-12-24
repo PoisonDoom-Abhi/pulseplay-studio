@@ -87,42 +87,48 @@ object LyricsFetcher {
         null
     }
 
-    private fun tryLrclibGet(trackName: String, artistName: String): String? = try {
-        val t = URLEncoder.encode(trackName, "UTF-8")
-        val a = URLEncoder.encode(artistName, "UTF-8")
-        val body = httpGet("https://lrclib.net/api/get?track_name=$t&artist_name=$a") ?: return null
-        val json = JSONObject(body)
-        json.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-            ?: json.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun tryLrclibSearch(query: String): String? = try {
-        val q = URLEncoder.encode(query, "UTF-8")
-        val body = httpGet("https://lrclib.net/api/search?q=$q") ?: return null
-        val arr = JSONArray(body)
-        var plainFallback: String? = null
-        for (i in 0 until arr.length().coerceAtMost(6)) {
-            val item = arr.getJSONObject(i)
-            val synced = item.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-            if (synced != null) return synced
-            if (plainFallback == null) {
-                plainFallback = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
-            }
+    private fun tryLrclibGet(trackName: String, artistName: String): String? {
+        return try {
+            val t = URLEncoder.encode(trackName, "UTF-8")
+            val a = URLEncoder.encode(artistName, "UTF-8")
+            val body = httpGet("https://lrclib.net/api/get?track_name=$t&artist_name=$a") ?: return null
+            val json = JSONObject(body)
+            json.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+                ?: json.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+        } catch (_: Exception) {
+            null
         }
-        plainFallback
-    } catch (_: Exception) {
-        null
     }
 
-    private fun tryLyricsOvh(artist: String, title: String): String? = try {
-        val a = URLEncoder.encode(artist, "UTF-8").replace("+", "%20")
-        val t = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
-        val body = httpGet("https://api.lyrics.ovh/v1/$a/$t") ?: return null
-        JSONObject(body).optString("lyrics").takeIf { it.isNotBlank() && it != "null" }
-    } catch (_: Exception) {
-        null
+    private fun tryLrclibSearch(query: String): String? {
+        return try {
+            val q = URLEncoder.encode(query, "UTF-8")
+            val body = httpGet("https://lrclib.net/api/search?q=$q") ?: return null
+            val arr = JSONArray(body)
+            var plainFallback: String? = null
+            for (i in 0 until arr.length().coerceAtMost(6)) {
+                val item = arr.getJSONObject(i)
+                val synced = item.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+                if (synced != null) return synced
+                if (plainFallback == null) {
+                    plainFallback = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+                }
+            }
+            plainFallback
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun tryLyricsOvh(artist: String, title: String): String? {
+        return try {
+            val a = URLEncoder.encode(artist, "UTF-8").replace("+", "%20")
+            val t = URLEncoder.encode(title, "UTF-8").replace("+", "%20")
+            val body = httpGet("https://api.lyrics.ovh/v1/$a/$t") ?: return null
+            JSONObject(body).optString("lyrics").takeIf { it.isNotBlank() && it != "null" }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun saveSidecarLrc(trackPath: String, lyrics: String) {

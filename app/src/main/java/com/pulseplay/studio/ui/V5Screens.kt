@@ -59,20 +59,18 @@ fun AssistantScreen(
             contentPadding = PaddingValues(vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Daily Picks Hero Shelf
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SurfaceDark.copy(alpha = 0.92f)),
-                    shape = RoundedCornerShape(18.dp)
-                ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Default.AutoAwesome, null, tint = AccentPink, modifier = Modifier.size(20.dp))
-                            Text("Daily Recommended Picks", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, color = TextPrimary)
-                        }
-                        if (dailyPicks.isEmpty()) {
-                            Text("Download or import a few songs and I'll curate personalized daily picks here!", fontSize = 12.sp, color = TextMuted)
-                        } else {
+            // Daily Picks Hero Shelf (only shown when non-empty; moved to Home in v5.3!)
+            if (dailyPicks.isNotEmpty()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = SurfaceDark.copy(alpha = 0.92f)),
+                        shape = RoundedCornerShape(18.dp)
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Default.AutoAwesome, null, tint = AccentPink, modifier = Modifier.size(20.dp))
+                                Text("Daily Recommended Picks", fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, color = TextPrimary)
+                            }
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 items(dailyPicks, key = { it.track.path }) { pick ->
                                     Column(

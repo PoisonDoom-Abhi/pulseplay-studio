@@ -542,6 +542,17 @@ class StorageManager(context: Context) {
         prefs.edit().putString("download_history_json", arr.toString()).apply()
     }
 
+    fun saveLastQueue(paths: List<String>) {
+        prefs.edit().putString("last_queue_paths_json", JSONArray(paths.take(200)).toString()).apply()
+    }
+
+    fun loadLastQueue(): List<String> = try {
+        val arr = JSONArray(prefs.getString("last_queue_paths_json", "[]") ?: "[]")
+        List(arr.length()) { arr.getString(it) }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     fun saveLastPlayedState(path: String, positionMs: Long) {
         prefs.edit()
             .putString("last_track_path", path)

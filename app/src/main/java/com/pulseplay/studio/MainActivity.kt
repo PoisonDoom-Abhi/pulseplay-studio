@@ -109,7 +109,6 @@ class MainActivity : ComponentActivity() {
 private enum class AppTab(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Default.Home),
     LIBRARY("Library", Icons.Default.LibraryMusic),
-    ASSISTANT("Manager", Icons.Default.AutoAwesome),
     DOWNLOAD("Download", Icons.Default.Download),
     SETTINGS("Settings", Icons.Default.Settings)
 }
@@ -212,6 +211,8 @@ fun PulsePlayStudioApp(
     var showThemeConfigurator by remember { mutableStateOf(false) }
     var showYouTubeLogin by remember { mutableStateOf(false) }
     var showNotificationsDialog by remember { mutableStateOf(false) }
+    var showHistoryScreen by remember { mutableStateOf(false) }
+    var showManagerScreen by remember { mutableStateOf(false) }
     var prefillDownloadUrl by remember { mutableStateOf("") }
     var playlistPickerTrack by remember { mutableStateOf<LocalTrack?>(null) }
     var deleteConfirmTrack by remember { mutableStateOf<LocalTrack?>(null) }
@@ -289,10 +290,17 @@ fun PulsePlayStudioApp(
             vm.refreshLibrary(showToast = true)
         }
     }
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {}
     LaunchedEffect(Unit) {
         val alreadyGranted = ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
         if (!alreadyGranted) {
             permissionLauncher.launch(audioPermission)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val notifOk = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            if (!notifOk) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -303,6 +311,90 @@ fun PulsePlayStudioApp(
     val cookiesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { vm.importCookiesUri(it) } }
+
+    if (showManagerScreen) {
+        BackHandler { showManagerScreen = false }
+        Scaffold(
+            containerColor = BgDark,
+            contentColor = TextPrimary,
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = SurfaceDark),
+                    navigationIcon = {
+                        IconButton(onClick = { showManagerScreen = false }) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White) }
+                    },
+                    title = { Text("Smart Manager", fontWeight = FontWeight.Bold, color = Color.White) }
+                )
+            }
+        ) { p ->
+            Box(Modifier.padding(p).fillMaxSize()) {
+                AssistantScreen(
+                    dailyPicks = emptyList(),
+                    messages = assistantMessages,
+                    onAsk = { vm.askAssistant(it) },
+                    onAutoSortGenre = { vm.autoCreateGenrePlaylists() },
+                    onAutoSortArtist = { vm.autoCreateArtistPlaylists() },
+                    onDeleteAllPlaylists = { vm.deleteAllPlaylists() },
+                    onDeleteArtistPlaylists = { vm.deletePlaylistsWithPrefix("Artist ·", "Artist") },
+                    onDeleteGenrePlaylists = { vm.deletePlaylistsWithPrefix("Genre ·", "Genre") },
+                    onMergeArtists = { vm.mergeDuplicateArtists() },
+                    onCleanDuplicates = { vm.cleanDuplicateSongs() },
+                    onPlayTrack = { t, list -> vm.playTrack(t, list); showManagerScreen = false },
+                    onAddToQueue = { vm.addToQueue(it) }
+                )
+            }
+        }
+        return
+    }
+
+    if (showHistoryScreen) {
+        BackHandler { showHistoryScreen = false }
+        val histTracks = recentPaths.mapNotNull { path -> tracks.find { it.path == path } }
+        Scaffold(
+            containerColor = BgDark,
+            contentColor = TextPrimary,
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = SurfaceDark),
+                    navigationIcon = {
+                        IconButton(onClick = { showHistoryScreen = false }) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White) }
+                    },
+                    title = { Text("Listening History", fontWeight = FontWeight.Bold, color = Color.White) },
+                    actions = {
+                        if (histTracks.isNotEmpty()) {
+                            TextButton(onClick = { vm.resetPlayStats() }) { Text("Clear", color = Color(0xFFF87171)) }
+                        }
+                    }
+                )
+            }
+        ) { p ->
+            if (histTracks.isEmpty()) {
+                Box(Modifier.padding(p).fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("No listening history yet — play any song!", color = TextMuted)
+                }
+            } else {
+                LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(p)) {
+                    items(histTracks, key = { "hist_${it.path}" }) { t ->
+                        val count = playCounts[t.path] ?: 0
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SurfaceDark)
+                                .clickable { vm.playTrack(t, histTracks); showHistoryScreen = false }.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CoverArtBox(thumbnailPath = t.thumbnailPath, seed = t.title, size = 46.dp, cornerRadius = 10.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(t.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${t.artist} · $count play${if (count == 1) "" else "s"}", fontSize = 11.sp, color = TextMuted, maxLines = 1)
+                            }
+                            Icon(Icons.Default.PlayArrow, null, tint = AccentPink)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
 
     if (showYouTubeLogin) {
         YouTubeLoginScreen(
@@ -385,8 +477,14 @@ fun PulsePlayStudioApp(
                         }
                     },
                     actions = {
-                        IconButton(onClick = { vm.refreshLibrary(showToast = true) }) {
-                            Icon(Icons.Default.Refresh, "Refresh", tint = TextPrimary)
+                        IconButton(onClick = { showNotificationsDialog = true }) {
+                            Icon(Icons.Default.Notifications, "Notifications", tint = TextPrimary)
+                        }
+                        IconButton(onClick = { showHistoryScreen = true }) {
+                            Icon(Icons.Default.History, "History", tint = TextPrimary)
+                        }
+                        IconButton(onClick = { showManagerScreen = true }) {
+                            Icon(Icons.Default.AutoAwesome, "Smart Manager", tint = AccentPink)
                         }
                     }
                 )
@@ -428,6 +526,7 @@ fun PulsePlayStudioApp(
                         likedPaths = likedPaths,
                         recentPaths = recentPaths,
                         playCounts = playCounts,
+                        dailyPicks = dailyPicks,
                         onPlay = { t, list -> vm.playTrack(t, list) },
                         onOpenLibraryPlaylists = {
                             librarySubTab = LibrarySubTab.PLAYLISTS
@@ -458,20 +557,6 @@ fun PulsePlayStudioApp(
                         onRemoveFromPlaylist = { plId, path -> vm.toggleTrackInPlaylist(plId, path) },
                         onDelete = { deleteConfirmTrack = it },
                         onImportFile = { importLauncher.launch(arrayOf("audio/*")) }
-                    )
-                    AppTab.ASSISTANT -> AssistantScreen(
-                        dailyPicks = dailyPicks,
-                        messages = assistantMessages,
-                        onAsk = { vm.askAssistant(it) },
-                        onAutoSortGenre = { vm.autoCreateGenrePlaylists() },
-                        onAutoSortArtist = { vm.autoCreateArtistPlaylists() },
-                        onDeleteAllPlaylists = { vm.deleteAllPlaylists() },
-                        onDeleteArtistPlaylists = { vm.deletePlaylistsWithPrefix("Artist ·", "Artist") },
-                        onDeleteGenrePlaylists = { vm.deletePlaylistsWithPrefix("Genre ·", "Genre") },
-                        onMergeArtists = { vm.mergeDuplicateArtists() },
-                        onCleanDuplicates = { vm.cleanDuplicateSongs() },
-                        onPlayTrack = { t, list -> vm.playTrack(t, list) },
-                        onAddToQueue = { vm.addToQueue(it) }
                     )
                     AppTab.DOWNLOAD -> DownloadScreen(
                         jobs = jobs,
@@ -953,7 +1038,7 @@ private fun SettingsMenuScreen(
         item { SettingsRow(Icons.Default.RestartAlt, "Reset listening stats", "Clear Last Played & Most Listened counts") { onResetStats() } }
         item {
             Text(
-                "App version 5.2",
+                "App version 5.3",
                 fontSize = 12.sp,
                 color = TextMuted,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
@@ -1477,6 +1562,7 @@ private fun HomeScreen(
     likedPaths: Set<String>,
     recentPaths: List<String>,
     playCounts: Map<String, Int>,
+    dailyPicks: List<com.pulseplay.studio.assistant.DailyPick>,
     onPlay: (LocalTrack, List<LocalTrack>) -> Unit,
     onOpenLibraryPlaylists: () -> Unit,
     onOpenAllMusic: () -> Unit,
@@ -1506,6 +1592,25 @@ private fun HomeScreen(
                         Text("Welcome to PulsePlay Studio", fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         Text("Download songs or playlists from YouTube, and your Home feed will show Last Played, Most Listened, and Playlists.", color = TextMuted, fontSize = 13.sp)
                         Button(onClick = onOpenDownload, colors = ButtonDefaults.buttonColors(containerColor = AccentPink)) { Text("Go to Download") }
+                    }
+                }
+            }
+        }
+        // Daily Recommendations moved onto Home page!
+        if (dailyPicks.isNotEmpty()) {
+            item {
+                SectionHeader("Daily Picks for You", null, {})
+                Spacer(Modifier.height(10.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(dailyPicks, key = { "dp_${it.track.path}" }) { pick ->
+                        Column(
+                            modifier = Modifier.width(142.dp).clickable { onPlay(pick.track, dailyPicks.map { it.track }) }
+                        ) {
+                            CoverArtBox(thumbnailPath = pick.track.thumbnailPath, seed = pick.track.title + pick.reason, size = 142.dp, cornerRadius = 14.dp)
+                            Spacer(Modifier.height(6.dp))
+                            Text(pick.track.title, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(pick.reason, fontSize = 10.sp, color = AccentPink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -1628,10 +1733,12 @@ private fun LibraryScreen(
     var query by remember { mutableStateOf("") }
     var selectedAlbum by remember { mutableStateOf<String?>(null) }
     var selectedArtist by remember { mutableStateOf<String?>(null) }
+    var selectedGenre by remember { mutableStateOf<String?>(null) }
 
-    BackHandler(enabled = selectedAlbum != null || selectedArtist != null) {
+    BackHandler(enabled = selectedAlbum != null || selectedArtist != null || selectedGenre != null) {
         selectedAlbum = null
         selectedArtist = null
+        selectedGenre = null
     }
 
     val audioTracks = remember(tracks, query) {
@@ -1723,6 +1830,41 @@ private fun LibraryScreen(
             ) {
                 gridItems(recentlyAddedTracks, key = { "ra_${it.id}" }) { track ->
                     AlbumCoverCard(track, currentTrack?.path == track.path, track.path in likedPaths, { onPlay(track, recentlyAddedTracks) }, { onPlayNext(track) }, { onAddToQueue(track) }, { onToggleLike(track) }, { onAddToPlaylist(track) }, { onDelete(track) })
+                }
+            }
+            LibrarySubTab.GENRES -> {
+                val grouped = remember(audioTracks) { com.pulseplay.studio.assistant.MusicAssistant.groupByGenre(audioTracks) }
+                if (selectedGenre != null) {
+                    val genreTracks = grouped[selectedGenre] ?: emptyList()
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { selectedGenre = null }) { Icon(Icons.Default.ArrowBack, null) }
+                            Text(selectedGenre!!, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { if (genreTracks.isNotEmpty()) onPlay(genreTracks.first(), genreTracks) }) { Text("Play All") }
+                        }
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(genreTracks, key = { it.id }) { t -> LocalFileRow(t, { onPlay(t, genreTracks) }, { onPlayNext(t) }, { onAddToQueue(t) }, { shareTrackFile(context, t) }, { onDelete(t) }) }
+                        }
+                    }
+                } else if (grouped.isEmpty()) EmptyLibraryCard(onImportFile) else LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 20.dp)
+                ) {
+                    gridItems(grouped.entries.sortedByDescending { it.value.size }, key = { it.key }) { (genre, list) ->
+                        Column(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                                .background(Brush.linearGradient(paletteFor(genre)))
+                                .clickable { selectedGenre = genre }
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.Category, null, tint = Color.White, modifier = Modifier.size(26.dp))
+                            Text(genre, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, color = Color.White, maxLines = 1)
+                            Text("${list.size} song${if (list.size == 1) "" else "s"}", fontSize = 12.sp, color = Color.White.copy(alpha = 0.85f))
+                        }
+                    }
                 }
             }
             LibrarySubTab.ALBUMS -> {

@@ -161,13 +161,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _followedCreators.value = storage.loadFollowedCreators()
         _dailyPicks.value = MusicAssistant.generateDailyPicks(_tracks.value, _likedPaths.value, _playCounts.value)
 
-        // Restore last played song immediately so reopening the app NEVER shows an empty player!
+        // Restore last played song AND the ENTIRE queue immediately on launch!
         val (lastPath, lastPos) = storage.getLastPlayedState()
+        val savedQueuePaths = storage.loadLastQueue()
+        val trackMap = _tracks.value.associateBy { it.path }
+        val restoredQueue = savedQueuePaths.mapNotNull { trackMap[it] }
+        if (restoredQueue.isNotEmpty()) {
+            _queue.value = restoredQueue
+        }
         if (!lastPath.isNullOrBlank()) {
-            _tracks.value.find { it.path == lastPath }?.let { restored ->
+            trackMap[lastPath]?.let { restored ->
                 _currentTrack.value = restored
                 _positionMs.value = lastPos
                 _currentLyrics.value = storage.loadLyricsFor(restored.path)
+                if (_queue.value.isEmpty()) _queue.value = listOf(restored)
             }
         }
 
@@ -473,6 +480,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val startIndex = playable.indexOfFirst { it.path == track.path }.coerceAtLeast(0)
         _queue.value = playable
+        storage.saveLastQueue(playable.map { it.path })
         mc.setMediaItems(playable.map(::toMediaItem), startIndex, 0L)
         mc.playbackParameters = PlaybackParameters(_customRate.value, _customPitch.value)
         mc.prepare()
@@ -510,10 +518,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val mc = controller ?: return
         val cur = _currentTrack.value
         if (mc.mediaItemCount == 0 && cur != null) {
-            // Resume restored last-played song directly from saved position!
+            // Resume FULL restored queue starting right at the saved track & saved position!
+            val resumeQueue = _queue.value.ifEmpty { listOf(cur) }
+            val startIdx = resumeQueue.indexOfFirst { it.path == cur.path }.coerceAtLeast(0)
             val resumePos = _positionMs.value
-            _queue.value = listOf(cur)
-            mc.setMediaItems(listOf(toMediaItem(cur)), 0, resumePos)
+            mc.setMediaItems(resumeQueue.map(::toMediaItem), startIdx, resumePos)
             mc.playbackParameters = PlaybackParameters(_customRate.value, _customPitch.value)
             mc.prepare()
             mc.play()
@@ -538,7 +547,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _statusMessage.value = "Playing \"${track.title}\""
             return
         }
-        _queue.value = _queue.value + track
+        val updatedQ = _queue.value + track
+        _queue.value = updatedQ
+        storage.saveLastQueue(updatedQ.map { it.path })
         mc.addMediaItem(toMediaItem(track))
         _statusMessage.value = "Added \"${track.title}\" to queue"
     }
@@ -554,6 +565,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val mutable = _queue.value.toMutableList()
         mutable.add(insertIndex, track)
         _queue.value = mutable
+        storage.saveLastQueue(mutable.map { it.path })
         mc.addMediaItem(insertIndex, toMediaItem(track))
         _statusMessage.value = "\"${track.title}\" will play next"
     }
@@ -587,6 +599,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val item = mutable.removeAt(fromIndex)
         mutable.add(toIndex, item)
         _queue.value = mutable
+        storage.saveLastQueue(mutable.map { it.path })
         mc.moveMediaItem(fromIndex, toIndex)
     }
 
@@ -975,6 +988,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val update = AppUpdater.checkForUpdate(currentCode)
             if (update != null) {
                 if (silent) {
+                    CreatorNotifier.showUpdateNotification(app, update.tagName, update.title)
                     // Automatically download the update APK in the background!
                     _statusMessage.value = "Downloading update ${update.tagName} in background..."
                     val apk = AppUpdater.downloadApk(app, update.apkUrl) { pct ->

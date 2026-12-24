@@ -204,6 +204,15 @@ class MediaDownloader(
                 }
                 if (audioFormat != AudioFormatOption.WAV && strategy.allowMetadata) {
                     request.addOption("--embed-metadata")
+                    request.addOption("--parse-metadata", "title:%(artist)s - %(title)s")
+                    if (audioFormat == AudioFormatOption.MP3 || audioFormat == AudioFormatOption.M4A) {
+                        request.addOption("--embed-thumbnail")
+                    }
+                    // Also grab subtitles/lyrics sidecar if available on YouTube
+                    request.addOption("--write-subs")
+                    request.addOption("--write-auto-subs")
+                    request.addOption("--sub-langs", "en.*,en")
+                    request.addOption("--sub-format", "lrc/vtt/srt")
                 }
             } else {
                 request.addOption("-f", strategy.videoFormat)

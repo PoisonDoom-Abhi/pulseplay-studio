@@ -121,6 +121,29 @@ object CreatorNotifier {
         nm.notify(upload.videoId.hashCode(), n)
     }
 
+    fun showUpdateNotification(context: Context, tagName: String, title: String) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(CHANNEL_ID, "Artist & Creator Updates", NotificationManager.IMPORTANCE_DEFAULT)
+            nm.createNotificationChannel(ch)
+        }
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context, 9013, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("PulsePlay update available: $tagName")
+            .setContentText("$title — open app to install")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(9013, n)
+    }
+
     fun showDailyPickNotification(context: Context, trackTitle: String, artist: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

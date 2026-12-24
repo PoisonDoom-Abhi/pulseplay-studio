@@ -149,8 +149,8 @@ object MusicAssistant {
         val id = "${System.currentTimeMillis()}"
 
         return when {
-            // 1. Delete / Remove / Clear Playlists commands
-            (q.contains("delete") || q.contains("remove") || q.contains("clear")) && q.contains("playlist") -> {
+            // 1. Delete / Wipe / Clear / Remove Playlists commands (many natural phrasings!)
+            (q.contains("delete") || q.contains("remove") || q.contains("clear") || q.contains("wipe") || q.contains("erase") || q.contains("drop") || q.contains("nuke") || q.contains("get rid")) && q.contains("playlist") -> {
                 when {
                     q.contains("artist") -> {
                         val count = playlists.count { it.name.startsWith("Artist ·") }
@@ -184,8 +184,8 @@ object MusicAssistant {
                 }
             }
 
-            // 2. Merge / Combine / Fix duplicate artists
-            q.contains("merge") || q.contains("combine") || q.contains("multiple artist") || q.contains("fix artist") || q.contains("duplicate artist") -> {
+            // 2. Merge / Combine / Unify / Fix duplicate artists
+            q.contains("merge") || q.contains("combine") || q.contains("unify") || q.contains("multiple artist") || q.contains("fix artist") || q.contains("duplicate artist") || q.contains("same artist") || q.contains("fix name") -> {
                 val mergedGroups = groupByArtist(audio)
                 val preview = mergedGroups.entries.sortedByDescending { it.value.size }.take(6)
                     .joinToString("\n") { "• ${it.key}: ${it.value.size} song(s)" }
@@ -198,7 +198,7 @@ object MusicAssistant {
             }
 
             // 3. Delete / clean duplicate songs
-            q.contains("duplicate") && (q.contains("delete") || q.contains("remove") || q.contains("clean") || q.contains("fix")) -> {
+            q.contains("duplicate") && (q.contains("delete") || q.contains("remove") || q.contains("clean") || q.contains("fix") || q.contains("wipe") || q.contains("kill") || q.contains("erase")) -> {
                 AssistantMessage(
                     id, true,
                     if (duplicateCount == 0) "No duplicate songs found — your library is already clean!"
@@ -248,8 +248,8 @@ object MusicAssistant {
                 )
             }
 
-            // 6. Recommend daily songs
-            q.contains("recommend") || q.contains("daily") || q.contains("suggest") || q.contains("pick") -> {
+            // 6. Recommend / daily / vibe / mood / most listened
+            q.contains("recommend") || q.contains("daily") || q.contains("suggest") || q.contains("pick") || q.contains("vibe") || q.contains("what should i") || q.contains("something good") || q.contains("most played") || q.contains("top song") -> {
                 val picks = generateDailyPicks(audio, likedPaths, playCounts, 5)
                 AssistantMessage(
                     id, true,
@@ -258,8 +258,8 @@ object MusicAssistant {
                 )
             }
 
-            // 7. Stats
-            q.contains("stat") || q.contains("summary") || q.contains("info") -> {
+            // 7. Stats / Who do I listen to most
+            q.contains("stat") || q.contains("summary") || q.contains("info") || q.contains("how many") || q.contains("who do i listen") || q.contains("top artist") -> {
                 val genres = groupByGenre(audio)
                 val topGenre = genres.maxByOrNull { it.value.size }?.key ?: "None"
                 val topArtist = groupByArtist(audio).maxByOrNull { it.value.size }?.key ?: "None"

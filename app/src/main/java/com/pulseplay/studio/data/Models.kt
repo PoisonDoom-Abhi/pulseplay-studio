@@ -71,6 +71,7 @@ enum class AudioFocusBehavior(val label: String, val subtitle: String) {
 enum class LibrarySubTab(val id: String, val label: String) {
     ALL_MUSIC("ALL_MUSIC", "All Music"),
     RECENTLY_ADDED("RECENTLY_ADDED", "Recently Added"),
+    GENRES("GENRES", "Genres"),
     ALBUMS("ALBUMS", "Albums"),
     ARTISTS("ARTISTS", "Artists"),
     PLAYLISTS("PLAYLISTS", "Playlists"),

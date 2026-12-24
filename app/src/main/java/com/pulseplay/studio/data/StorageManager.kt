@@ -139,7 +139,9 @@ class StorageManager(context: Context) {
             if (relFolder in excludedFolders) return@forEach
             if (hideShort && file.length() < 350_000L) return@forEach
 
-            val (artist, title) = parseName(file.nameWithoutExtension)
+            val (parsedArtist, title) = parseName(file.nameWithoutExtension)
+            val embeddedArtist = extractEmbeddedArtist(file)
+            val artist = embeddedArtist ?: parsedArtist
             val key = dedupKey(title, file.length(), false)
             if (!seenKeys.add(key)) return@forEach
             seenPaths.add(canon)
@@ -205,7 +207,7 @@ class StorageManager(context: Context) {
                         if (folderName in excludedFolders) continue
 
                         val rawTitle = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
-                        val rawArtist = cursor.getString(artistCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Device Audio"
+                        val rawArtist = cursor.getString(artistCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "Unknown"
                         val rawAlbum = cursor.getString(albumCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: folderName
 
                         val key = dedupKey(rawTitle, size, false)
@@ -578,10 +580,24 @@ class StorageManager(context: Context) {
         prefs.getBoolean("widget_playing", false)
     )
 
+    private fun extractEmbeddedArtist(mediaFile: File): String? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(mediaFile.absolutePath)
+            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() && !it.equals("<unknown>", ignoreCase = true) }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { mmr.release() } catch (_: Exception) {}
+        }
+    }
+
     private fun parseName(raw: String): Pair<String, String> {
         val cleaned = raw.replace(Regex("^\\d{1,3}\\s*[-._]\\s*"), "").trim()
         val parts = cleaned.split(Regex("\\s+[-–]\\s+"))
         return if (parts.size >= 2) parts[0].trim() to parts.drop(1).joinToString(" - ").trim()
-        else "PulsePlay Local" to cleaned.ifEmpty { "Untitled" }
+        else "Unknown" to cleaned.ifEmpty { "Untitled" }
     }
 }

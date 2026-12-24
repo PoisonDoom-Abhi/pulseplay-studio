@@ -25,7 +25,7 @@ object LyricsFetcher {
      */
     suspend fun fetchLyrics(title: String, artist: String): String? = withContext(Dispatchers.IO) {
         val cleanTitle = cleanQuery(title)
-        val cleanArtist = if (artist.equals("PulsePlay Local", true) || artist.equals("Device Audio", true)) "" else cleanQuery(artist)
+        val cleanArtist = if (artist.equals("Unknown", true) || artist.equals("Unknown Artist", true) || artist.equals("PulsePlay Local", true) || artist.equals("Device Audio", true)) "" else cleanQuery(artist)
         if (cleanTitle.isBlank()) return@withContext null
 
         // 1. Exact get endpoint

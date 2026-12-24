@@ -30,7 +30,7 @@ jobs:
           packages: platform-tools
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon -PverCode=$((40 + ${{ github.run_number }}))
 
       - name: Rename APK for clarity
         run: |

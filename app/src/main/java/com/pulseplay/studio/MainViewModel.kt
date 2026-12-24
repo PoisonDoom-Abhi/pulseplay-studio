@@ -101,7 +101,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         _jobs.value = storage.loadDownloadHistory()
-        refreshLibrary()
+        // Show cached tracks INSTANTLY on app launch — zero manual rescan needed!
+        _tracks.value = storage.loadCachedTracks()
+        _playlists.value = storage.loadPlaylists()
+        _likedPaths.value = storage.getLikedPaths()
+        _recentPaths.value = storage.loadRecentPaths()
+        _playCounts.value = storage.loadPlayCounts()
+        _trashFiles.value = storage.scanTrash()
+        _allFolders.value = storage.scanAllFolders()
+        refreshLibrary(showToast = false)
         connectPlayer(app)
         startProgressLoop()
     }
@@ -575,6 +583,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _statusMessage.value = "Moved \"${track.title}\" to Trash"
         }
     }
+
+    fun deleteTrackPermanently(track: LocalTrack) {
+        viewModelScope.launch(Dispatchers.IO) {
+            storage.deleteFromPhoneStorage(track)
+            refreshLibrary()
+            _statusMessage.value = "Deleted \"${track.title}\" from phone storage"
+        }
+    }
+
+    fun findMatchingVideo(track: LocalTrack): LocalTrack? {
+        val norm = track.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+        if (norm.length < 2) return null
+        return _tracks.value.firstOrNull { candidate ->
+            candidate.isVideo && candidate.title.lowercase().replace(Regex("[^a-z0-9]"), "") == norm
+        }
+    }
+
+    fun getLyricsForTrack(path: String): String = storage.loadLyricsFor(path)
 
     override fun onCleared() {
         controller?.release()

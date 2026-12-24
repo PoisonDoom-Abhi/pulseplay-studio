@@ -8,6 +8,7 @@ data class LocalTrack(
     val format: String,
     val sizeBytes: Long,
     val isVideo: Boolean = false,
+    val isDeviceFile: Boolean = false,
     val addedAt: Long = System.currentTimeMillis(),
     val thumbnailPath: String? = null,
     val folderLabel: String = "Music",
@@ -69,6 +70,7 @@ enum class AudioFocusBehavior(val label: String, val subtitle: String) {
 
 enum class LibrarySubTab(val id: String, val label: String) {
     ALL_MUSIC("ALL_MUSIC", "All Music"),
+    RECENTLY_ADDED("RECENTLY_ADDED", "Recently Added"),
     ALBUMS("ALBUMS", "Albums"),
     ARTISTS("ARTISTS", "Artists"),
     PLAYLISTS("PLAYLISTS", "Playlists"),

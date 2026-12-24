@@ -8,21 +8,33 @@ android {
     namespace = "com.pulseplay.studio"
     compileSdk = 35
 
+    val verCode = (project.findProperty("verCode") as String?)?.toIntOrNull() ?: 42
+
     defaultConfig {
         applicationId = "com.pulseplay.studio"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = verCode
+        versionName = "4.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
+    signingConfigs {
+        create("pulseplay") {
+            storeFile = file("pulseplay-upload.keystore")
+            storePassword = "pulseplay123"
+            keyAlias = "pulseplay"
+            keyPassword = "pulseplay123"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("pulseplay")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -30,6 +42,7 @@ android {
         }
         debug {
             applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("pulseplay")
         }
     }
 
@@ -80,8 +93,9 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlVersion")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlVersion")
 
-    // Background audio playback + lock-screen/notification controls
+    // Background audio playback + inline video player + lock-screen/notification controls
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
+    implementation("androidx.media3:media3-ui:$media3Version")
 }

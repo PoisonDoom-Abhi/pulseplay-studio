@@ -3,10 +3,16 @@ package com.pulseplay.studio
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -200,6 +206,7 @@ fun PulsePlayStudioApp(
     var showFullPlayer by remember { mutableStateOf(false) }
     var showThemeConfigurator by remember { mutableStateOf(false) }
     var playlistPickerTrack by remember { mutableStateOf<LocalTrack?>(null) }
+    var deleteConfirmTrack by remember { mutableStateOf<LocalTrack?>(null) }
 
     val settings by vm.settings.collectAsState()
     val tracks by vm.tracks.collectAsState()
@@ -236,6 +243,7 @@ fun PulsePlayStudioApp(
     } else {
         Manifest.permission.READ_EXTERNAL_STORAGE
     }
+    val context = LocalContext.current
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -244,7 +252,10 @@ fun PulsePlayStudioApp(
         }
     }
     LaunchedEffect(Unit) {
-        permissionLauncher.launch(audioPermission)
+        val alreadyGranted = ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+        if (!alreadyGranted) {
+            permissionLauncher.launch(audioPermission)
+        }
     }
 
     val bgPickerLauncher = rememberLauncherForActivityResult(
@@ -387,7 +398,7 @@ fun PulsePlayStudioApp(
                         onCreatePlaylist = { vm.createPlaylist(it) },
                         onDeletePlaylist = { vm.deletePlaylist(it) },
                         onRemoveFromPlaylist = { plId, path -> vm.toggleTrackInPlaylist(plId, path) },
-                        onDelete = { vm.deleteTrack(it) },
+                        onDelete = { deleteConfirmTrack = it },
                         onImportFile = { importLauncher.launch(arrayOf("audio/*")) }
                     )
                     AppTab.DOWNLOAD -> DownloadScreen(
@@ -416,7 +427,7 @@ fun PulsePlayStudioApp(
                         onRestoreTrash = { vm.restoreTrashFile(it) },
                         onDeleteTrashPermanent = { vm.deleteTrashFilePermanently(it) },
                         onEmptyTrash = { vm.emptyTrash() },
-                        onDeleteDuplicate = { vm.deleteTrack(it) },
+                        onDeleteDuplicate = { deleteConfirmTrack = it },
                         onUpdateEngine = { vm.updateYtDlpEngine() },
                         onClearHistory = { vm.clearDownloadHistory() },
                         onResetStats = { vm.resetPlayStats() }
@@ -433,6 +444,26 @@ fun PulsePlayStudioApp(
             onDismiss = { playlistPickerTrack = null },
             onToggle = { plId -> vm.toggleTrackInPlaylist(plId, track.path) },
             onCreateNew = { name -> vm.createPlaylist(name) }
+        )
+    }
+
+    deleteConfirmTrack?.let { track ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTrack = null },
+            title = { Text("Remove \"${track.title}\"?", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = { Text("Move it to Trash (can restore later), or permanently delete the file from your phone storage?") },
+            dismissButton = {
+                TextButton(onClick = {
+                    vm.deleteTrack(track)
+                    deleteConfirmTrack = null
+                }) { Text("Move to Trash", color = Color.White) }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.deleteTrackPermanently(track)
+                    deleteConfirmTrack = null
+                }) { Text("Delete from Phone", color = Color(0xFFF87171), fontWeight = FontWeight.Bold) }
+            }
         )
     }
 }
@@ -721,7 +752,7 @@ private fun SettingsMenuScreen(
         item { SettingsRow(Icons.Default.RestartAlt, "Reset listening stats", "Clear Last Played & Most Listened counts") { onResetStats() } }
         item {
             Text(
-                "App version 4.0",
+                "App version 4.2",
                 fontSize = 12.sp,
                 color = TextMuted,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
@@ -1348,6 +1379,18 @@ private fun LibraryScreen(
     val audioTracks = remember(tracks, query) {
         tracks.filter { !it.isVideo }.filter { query.isBlank() || it.title.contains(query, ignoreCase = true) || it.artist.contains(query, ignoreCase = true) }
     }
+    // All Music shows PulsePlay's own downloads/imports (device files live inside the Local folder card!)
+    val appMusicTracks = remember(audioTracks) {
+        audioTracks.filter { !it.isDeviceFile }
+    }
+    val deviceAudioTracks = remember(audioTracks) {
+        audioTracks.filter { it.isDeviceFile }
+    }
+    val recentlyAddedTracks = remember(tracks, query) {
+        tracks.filter { !it.isVideo }
+            .filter { query.isBlank() || it.title.contains(query, ignoreCase = true) || it.artist.contains(query, ignoreCase = true) }
+            .sortedByDescending { it.addedAt }
+    }
     val allFiltered = remember(tracks, query) {
         tracks.filter { query.isBlank() || it.title.contains(query, ignoreCase = true) || it.artist.contains(query, ignoreCase = true) }
     }
@@ -1374,14 +1417,54 @@ private fun LibraryScreen(
             )
         }
         when (selectedSubTab) {
-            LibrarySubTab.ALL_MUSIC -> if (audioTracks.isEmpty()) EmptyLibraryCard(onImportFile) else LazyVerticalGrid(
+            LibrarySubTab.ALL_MUSIC -> {
+                if (appMusicTracks.isEmpty() && deviceAudioTracks.isEmpty()) {
+                    EmptyLibraryCard(onImportFile)
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(bottom = 20.dp)
+                    ) {
+                        // Local folder card holds detected phone music cleanly instead of flooding All Music!
+                        if (deviceAudioTracks.isNotEmpty()) {
+                            item(key = "local_folder_card") {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Brush.linearGradient(listOf(AccentPurple.copy(alpha = 0.35f), SurfaceDark)))
+                                        .clickable { onSelectSubTab(LibrarySubTab.LOCAL) }
+                                        .padding(9.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp))
+                                            .background(Brush.linearGradient(listOf(AccentPurple, AccentPink))),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Default.Folder, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Text("Local", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                                    Text("${deviceAudioTracks.size} phone song${if (deviceAudioTracks.size == 1) "" else "s"}", fontSize = 11.sp, color = TextMuted, maxLines = 1)
+                                }
+                            }
+                        }
+                        gridItems(appMusicTracks, key = { it.id }) { track ->
+                            AlbumCoverCard(track, currentTrack?.path == track.path, track.path in likedPaths, { onPlay(track, appMusicTracks) }, { onPlayNext(track) }, { onAddToQueue(track) }, { onToggleLike(track) }, { onAddToPlaylist(track) }, { onDelete(track) })
+                        }
+                    }
+                }
+            }
+            LibrarySubTab.RECENTLY_ADDED -> if (recentlyAddedTracks.isEmpty()) EmptyLibraryCard(onImportFile) else LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(bottom = 20.dp)
             ) {
-                gridItems(audioTracks, key = { it.id }) { track ->
-                    AlbumCoverCard(track, currentTrack?.path == track.path, track.path in likedPaths, { onPlay(track, audioTracks) }, { onPlayNext(track) }, { onAddToQueue(track) }, { onToggleLike(track) }, { onAddToPlaylist(track) }, { onDelete(track) })
+                gridItems(recentlyAddedTracks, key = { "ra_${it.id}" }) { track ->
+                    AlbumCoverCard(track, currentTrack?.path == track.path, track.path in likedPaths, { onPlay(track, recentlyAddedTracks) }, { onPlayNext(track) }, { onAddToQueue(track) }, { onToggleLike(track) }, { onAddToPlaylist(track) }, { onDelete(track) })
                 }
             }
             LibrarySubTab.ALBUMS -> {
@@ -1641,6 +1724,36 @@ private fun FullPlayerScreen(
     var activeDrawerTab by remember { mutableStateOf<Int?>(null) }
     var editingLyrics by remember { mutableStateOf(false) }
     var lyricsDraft by remember { mutableStateOf("") }
+    var videoMode by remember { mutableStateOf(false) }
+    var showVideoCaptions by remember { mutableStateOf(true) }
+
+    val matchingVideo = remember(track.path) { vm.findMatchingVideo(track) }
+    val videoPlayer = remember(matchingVideo?.path, videoMode) {
+        if (videoMode && matchingVideo != null) {
+            ExoPlayer.Builder(context).build().apply {
+                setMediaItem(androidx.media3.common.MediaItem.fromUri(Uri.fromFile(File(matchingVideo.path))))
+                prepare()
+                seekTo(pos.coerceAtLeast(0L))
+                playWhenReady = true
+            }
+        } else null
+    }
+    DisposableEffect(videoPlayer) {
+        onDispose { videoPlayer?.release() }
+    }
+    LaunchedEffect(track.path) {
+        videoMode = false
+    }
+
+    // Pick a readable caption line based on playback progress when lyrics exist
+    val captionLine = remember(lyrics, pos, dur) {
+        val lines = lyrics.lines().map { it.trim().replace(Regex("^\\[\\d+:\\d+([.:]\\d+)?]\\s*"), "") }.filter { it.isNotBlank() }
+        if (lines.isEmpty() || dur <= 0L) ""
+        else {
+            val idx = ((pos.toFloat() / dur.toFloat()) * lines.size).toInt().coerceIn(0, lines.lastIndex)
+            lines[idx]
+        }
+    }
 
     Surface(color = BgDark, contentColor = TextPrimary, modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -1653,7 +1766,35 @@ private fun FullPlayerScreen(
             ) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Close", tint = TextPrimary, modifier = Modifier.size(30.dp)) }
-                    Text("NOW PLAYING", fontSize = 12.sp, letterSpacing = 1.5.sp, color = TextMuted, fontWeight = FontWeight.Bold)
+
+                    // YouTube Music–style Song | Video switcher when a matching local video is detected!
+                    if (matchingVideo != null) {
+                        Row(
+                            modifier = Modifier.clip(RoundedCornerShape(999.dp)).background(Color.White.copy(alpha = 0.12f)).padding(3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (!videoMode) AccentPink else Color.Transparent)
+                                    .clickable { videoMode = false }
+                                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                            ) { Text("Song", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White) }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (videoMode) AccentPink else Color.Transparent)
+                                    .clickable {
+                                        if (isPlaying) vm.togglePlayPause() // Pause audio track while inline video plays audio
+                                        videoMode = true
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                            ) { Text("Video", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White) }
+                        }
+                    } else {
+                        Text("NOW PLAYING", fontSize = 12.sp, letterSpacing = 1.5.sp, color = TextMuted, fontWeight = FontWeight.Bold)
+                    }
+
                     TextButton(onClick = { showMixDialog = true }) {
                         Icon(Icons.Default.Tune, null, tint = AccentPink, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
@@ -1661,14 +1802,49 @@ private fun FullPlayerScreen(
                     }
                 }
 
-                CoverArtBox(
-                    thumbnailPath = track.thumbnailPath,
-                    seed = track.title + track.artist,
-                    isVideo = track.isVideo,
-                    size = 290.dp,
-                    cornerRadius = 24.dp,
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                )
+                // Cover Art OR Inline Video Player with Live Lyrics Captions!
+                if (videoMode && videoPlayer != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(270.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color.Black)
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    player = videoPlayer
+                                    useController = true
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (showVideoCaptions && captionLine.isNotBlank()) {
+                            Text(
+                                text = captionLine,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 44.dp, start = 12.dp, end = 12.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black.copy(alpha = 0.72f))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                } else {
+                    CoverArtBox(
+                        thumbnailPath = track.thumbnailPath,
+                        seed = track.title + track.artist,
+                        isVideo = track.isVideo,
+                        size = 290.dp,
+                        cornerRadius = 24.dp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
+                }
 
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1681,12 +1857,17 @@ private fun FullPlayerScreen(
                         }
                     }
 
-                    // Pill Action Row inspired by Screenshot 1
+                    // Pill Action Row (Share removed as requested!)
                     Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PlayerPill(Icons.Default.PlaylistAdd, "Save", onAddToPlaylist)
                         PlayerPill(Icons.Default.Tune, "Mix") { showMixDialog = true }
-                        PlayerPill(Icons.Default.Share, "Share") { shareTrackFile(context, track) }
                         PlayerPill(Icons.Default.Lyrics, "Lyrics") { activeDrawerTab = 1 }
+                        if (videoMode) {
+                            PlayerPill(
+                                if (showVideoCaptions) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionOff,
+                                if (showVideoCaptions) "CC On" else "CC Off"
+                            ) { showVideoCaptions = !showVideoCaptions }
+                        }
                     }
 
                     Slider(

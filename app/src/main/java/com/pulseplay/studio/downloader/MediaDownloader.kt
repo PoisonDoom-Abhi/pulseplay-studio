@@ -13,6 +13,8 @@ class MediaDownloader(
     private val audioDir: File,
     private val videoDir: File
 ) {
+    private val mediaExts = setOf("mp3", "m4a", "wav", "flac", "opus", "ogg", "mp4", "mkv", "webm")
+
     fun updateEngine(): Result<String> {
         return try {
             val status = YoutubeDL.getInstance().updateYoutubeDL(context)
@@ -30,11 +32,14 @@ class MediaDownloader(
     }
 
     private fun normalizeUrl(raw: String): String {
-        val trimmed = raw.trim()
-        // music.youtube.com URLs trigger extra rate-limit sleeps; www.youtube.com resolves faster & cleaner.
-        return trimmed
+        return raw.trim()
             .replace("://music.youtube.com/", "://www.youtube.com/")
             .replace("://m.youtube.com/", "://www.youtube.com/")
+    }
+
+    private fun countMediaFiles(dir: File): Int {
+        if (!dir.exists()) return 0
+        return dir.walkTopDown().count { it.isFile && it.extension.lowercase() in mediaExts }
     }
 
     fun download(
@@ -49,12 +54,15 @@ class MediaDownloader(
         onProgress: (Float, String) -> Unit,
         onItemComplete: () -> Unit = {}
     ): Result<String> {
+        val outDir = if (mode == DownloadMode.AUDIO) audioDir else videoDir
+        if (!outDir.exists()) outDir.mkdirs()
+        val beforeCount = countMediaFiles(outDir)
+        var lastErrorLine = ""
+
         return try {
             val cleanUrl = normalizeUrl(url)
             val isPlaylistUrl = cleanUrl.contains("list=")
             val request = YoutubeDLRequest(cleanUrl)
-            val outDir = if (mode == DownloadMode.AUDIO) audioDir else videoDir
-            if (!outDir.exists()) outDir.mkdirs()
 
             if (includePlaylist && isPlaylistUrl) {
                 request.addOption(
@@ -76,15 +84,12 @@ class MediaDownloader(
 
             request.addOption("--newline")
             request.addOption("--no-warnings")
-            request.addOption("--socket-timeout", "20")
+            request.addOption("--socket-timeout", "25")
             request.addOption("--concurrent-fragments", "4")
             request.addOption("--no-mtime")
             request.addOption("--retries", "3")
             request.addOption("--fragment-retries", "3")
-            request.addOption("--no-check-formats")
 
-            // Write native thumbnail (.webp/.jpg/.png) directly — NO slow ffmpeg conversion step!
-            // Android BitmapFactory decodes .webp/.jpg/.png natively.
             if (downloadThumbnails) {
                 request.addOption("--write-thumbnail")
             }
@@ -96,7 +101,10 @@ class MediaDownloader(
                 if (audioFormat == AudioFormatOption.MP3 || audioFormat == AudioFormatOption.M4A) {
                     request.addOption("--audio-quality", "0")
                 }
-                request.addOption("--embed-metadata")
+                // WAV metadata embedding can crash ffmpeg in youtubedl-android — skip for WAV
+                if (audioFormat != AudioFormatOption.WAV) {
+                    request.addOption("--embed-metadata")
+                }
             } else {
                 val fmt = when (val h = videoQuality.maxHeight) {
                     null -> "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
@@ -112,6 +120,10 @@ class MediaDownloader(
 
             YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
                 val rawLine = line.trim()
+                if (rawLine.startsWith("ERROR:")) {
+                    lastErrorLine = rawLine
+                }
+
                 val match = itemRegex.find(rawLine)
                 if (match != null) {
                     currentItem = match.groupValues[1].toIntOrNull() ?: currentItem
@@ -123,16 +135,15 @@ class MediaDownloader(
                     return@execute
                 }
 
-                // Ignore noisy thumbnail write lines so the progress bar & label stay clean!
                 if (rawLine.startsWith("[info] Writing video thumbnail") ||
                     rawLine.startsWith("[info] Downloading")
                 ) {
                     val prefix = if (totalItems > 0) "Track $currentItem/$totalItems · " else ""
-                    onProgress(progress.coerceIn(0f, 99f), "${prefix}Preparing media...")
+                    onProgress(progress.coerceIn(0f, 98f), "${prefix}Preparing media...")
                     return@execute
                 }
 
-                if (rawLine.contains("[ExtractAudio]") || rawLine.contains("Destination:") && rawLine.contains(".mp3")) {
+                if (rawLine.contains("[ExtractAudio]") || (rawLine.contains("Deleting original file"))) {
                     val prefix = if (totalItems > 0) "Track $currentItem/$totalItems · " else ""
                     onProgress(99f, "${prefix}Saving audio...")
                     onItemComplete()
@@ -153,9 +164,24 @@ class MediaDownloader(
                 }
                 onProgress(computedPct.coerceIn(0f, 100f), detail)
             }
-            Result.success(if (totalItems > 0) "Downloaded $totalItems item(s) to ${outDir.name}/" else "Saved to ${outDir.name}/")
+
+            val added = (countMediaFiles(outDir) - beforeCount).coerceAtLeast(0)
+            if (added > 0) {
+                Result.success("Saved $added file(s) to ${outDir.name}/")
+            } else {
+                Result.success("Finished (${outDir.name}/)")
+            }
         } catch (e: Exception) {
-            Result.failure(e)
+            // Classic yt-dlp playlist behavior: returns exit code 1 when even 1 private/deleted
+            // track is skipped, EVEN IF all the other tracks downloaded cleanly!
+            val added = (countMediaFiles(outDir) - beforeCount).coerceAtLeast(0)
+            if (added > 0) {
+                onItemComplete()
+                Result.success("Saved $added file(s) to ${outDir.name}/ (skipped unavailable items)")
+            } else {
+                val msg = lastErrorLine.ifBlank { e.message ?: "Download failed" }
+                Result.failure(RuntimeException(msg, e))
+            }
         }
     }
 }

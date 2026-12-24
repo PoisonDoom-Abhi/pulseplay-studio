@@ -552,6 +552,58 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun createPlaylistAndAddTrack(name: String, trackPath: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val created = storage.createPlaylist(name).toMutableList()
+            if (created.isNotEmpty()) {
+                val first = created[0]
+                created[0] = first.copy(trackPaths = listOf(trackPath))
+                storage.savePlaylists(created)
+            }
+            _playlists.value = created
+            _statusMessage.value = "Added to new playlist \"$name\""
+        }
+    }
+
+    fun addTracksToPlaylist(playlistId: String, trackPaths: List<String>) {
+        if (trackPaths.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = _playlists.value.map { pl ->
+                if (pl.id != playlistId) pl
+                else {
+                    val merged = (pl.trackPaths + trackPaths).distinct()
+                    pl.copy(trackPaths = merged)
+                }
+            }
+            storage.savePlaylists(updated)
+            _playlists.value = updated
+            _statusMessage.value = "Added ${trackPaths.size} song${if (trackPaths.size == 1) "" else "s"} to playlist"
+        }
+    }
+
+    fun importCookiesUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val dest = File(getApplication<Application>().filesDir, "yt_cookies.txt")
+                getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output) }
+                }
+                _statusMessage.value = "Cookies imported! YouTube 403s should now be bypassed."
+            } catch (e: Exception) {
+                _statusMessage.value = "Cookie import failed: ${e.message}"
+            }
+        }
+    }
+
+    fun hasCookies(): Boolean = downloader.hasCookies()
+
+    fun clearCookies() {
+        val f = File(getApplication<Application>().filesDir, "yt_cookies.txt")
+        if (f.exists()) f.delete()
+        _statusMessage.value = "Cookies cleared"
+    }
+
     fun toggleTrackInPlaylist(playlistId: String, trackPath: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val updated = _playlists.value.map { pl ->

@@ -14,9 +14,13 @@ class MediaDownloader(
     private val videoDir: File
 ) {
     private val mediaExts = setOf("mp3", "m4a", "wav", "flac", "opus", "ogg", "mp4", "mkv", "webm")
+    private val cookiesFile: File
+        get() = File(context.filesDir, "yt_cookies.txt")
 
     @Volatile
     private var updatedNightlyThisSession = false
+
+    fun hasCookies(): Boolean = cookiesFile.exists() && cookiesFile.length() > 50
 
     fun updateEngine(nightly: Boolean = true): Result<String> {
         return try {
@@ -35,11 +39,34 @@ class MediaDownloader(
         }
     }
 
-    private fun normalizeUrl(raw: String): String {
-        return raw.trim()
+    /**
+     * Extracts & normalizes a single clean YouTube / YouTube Music URL.
+     * Fixes accidental double-pastes like:
+     *   "https://music.youtube.com/playlist?list=https://music.youtube.com/playlist?list=PLxxxx"
+     */
+    fun sanitizeUrl(raw: String, includePlaylist: Boolean): String {
+        val text = raw.trim().replace(Regex("[?&]drli=\\d+"), "")
+
+        // Look for the LAST real YouTube playlist ID (e.g. PL..., OLAK..., UU..., FL..., RD...)
+        val playlistMatches = Regex("""[?&]list=((?:PL|OLAK|UU|FL|RD|LL)[A-Za-z0-9_-]{8,})""").findAll(text).toList()
+        val videoMatches = Regex("""(?:[?&]v=|youtu\.be/|/shorts/)([A-Za-z0-9_-]{11})""").findAll(text).toList()
+
+        if (includePlaylist && playlistMatches.isNotEmpty()) {
+            val plId = playlistMatches.last().groupValues[1]
+            return "https://www.youtube.com/playlist?list=$plId"
+        }
+
+        if (videoMatches.isNotEmpty()) {
+            val vidId = videoMatches.last().groupValues[1]
+            return "https://www.youtube.com/watch?v=$vidId"
+        }
+
+        // Fallback: take the last http(s) URL token in the string
+        val urls = Regex("""https?://[^\s]+""").findAll(text).map { it.value }.toList()
+        val candidate = urls.lastOrNull() ?: text
+        return candidate
             .replace("://music.youtube.com/", "://www.youtube.com/")
             .replace("://m.youtube.com/", "://www.youtube.com/")
-            .replace(Regex("[?&]drli=\\d+"), "")
     }
 
     private fun countMediaFiles(dir: File): Int {
@@ -53,7 +80,8 @@ class MediaDownloader(
         val audioFormat: String,
         val videoFormat: String,
         val allowThumb: Boolean,
-        val allowMetadata: Boolean
+        val allowMetadata: Boolean,
+        val clearCache: Boolean = false
     )
 
     private fun buildStrategies(videoQuality: VideoQualityOption): List<Strategy> {
@@ -61,28 +89,40 @@ class MediaDownloader(
         val primaryVid = if (h == null) "bv*+ba/b/best" else "bv*[height<=$h]+ba/b[height<=$h]/b/best"
         return listOf(
             Strategy(
-                name = "Standard",
+                name = "Default (latest yt-dlp)",
                 clientArg = null,
                 audioFormat = "ba/bestaudio/b/best",
                 videoFormat = primaryVid,
                 allowThumb = true,
-                allowMetadata = true
+                allowMetadata = true,
+                clearCache = false
             ),
             Strategy(
-                name = "Android VR",
-                clientArg = "youtube:player_client=android_vr,ios",
+                name = "Web/TV Embedded",
+                clientArg = "youtube:player-client=web_embedded,web,tv",
                 audioFormat = "b/ba/best",
                 videoFormat = "b/best",
                 allowThumb = false,
-                allowMetadata = false
+                allowMetadata = false,
+                clearCache = true
             ),
             Strategy(
-                name = "Mobile Web fallback",
-                clientArg = "youtube:player_client=mweb,web_embedded",
+                name = "Android Client",
+                clientArg = "youtube:player_client=android",
+                audioFormat = "b/ba/best",
+                videoFormat = "b/best",
+                allowThumb = false,
+                allowMetadata = false,
+                clearCache = false
+            ),
+            Strategy(
+                name = "Universal Stream (18)",
+                clientArg = "youtube:player_client=android_vr,ios,mweb",
                 audioFormat = "18/b/ba",
                 videoFormat = "18/b",
                 allowThumb = false,
-                allowMetadata = false
+                allowMetadata = false,
+                clearCache = false
             )
         )
     }
@@ -102,8 +142,12 @@ class MediaDownloader(
         val outDir = if (mode == DownloadMode.AUDIO) audioDir else videoDir
         if (!outDir.exists()) outDir.mkdirs()
         val beforeCount = countMediaFiles(outDir)
-        val cleanUrl = normalizeUrl(url)
+        val cleanUrl = sanitizeUrl(url, includePlaylist)
         val isPlaylistUrl = cleanUrl.contains("list=")
+
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            return Result.failure(RuntimeException("Invalid link — paste a valid YouTube or YouTube Music URL."))
+        }
 
         fun executeStrategy(strategy: Strategy): Result<String> {
             val request = YoutubeDLRequest(cleanUrl)
@@ -122,7 +166,15 @@ class MediaDownloader(
                 request.addOption("--no-playlist")
             }
 
+            if (strategy.clearCache) {
+                request.addOption("--rm-cache-dir")
+            }
+
             strategy.clientArg?.let { request.addOption("--extractor-args", it) }
+
+            if (hasCookies()) {
+                request.addOption("--cookies", cookiesFile.absolutePath)
+            }
 
             request.addOption("--newline")
             request.addOption("--no-warnings")
@@ -221,17 +273,16 @@ class MediaDownloader(
         var lastResult = executeStrategy(strategies[0])
         if (lastResult.isSuccess) return lastResult
 
-        // On 403 Forbidden or format rejection, auto-update yt-dlp to NIGHTLY once per session!
+        // On any failure (403, format, API page), update yt-dlp to NIGHTLY once per session & retry
         val firstErr = lastResult.exceptionOrNull()?.message.orEmpty()
-        if (!updatedNightlyThisSession && (firstErr.contains("403", true) || firstErr.contains("format", true) || firstErr.contains("Forbidden", true))) {
-            onProgress(5f, "Updating yt-dlp nightly for 403 fix...")
+        if (!updatedNightlyThisSession && (firstErr.contains("403", true) || firstErr.contains("format", true) || firstErr.contains("Forbidden", true) || firstErr.contains("API page", true))) {
+            onProgress(5f, "Updating yt-dlp nightly...")
             updateEngine(nightly = true)
             updatedNightlyThisSession = true
             lastResult = executeStrategy(strategies[0])
             if (lastResult.isSuccess) return lastResult
         }
 
-        // Try remaining fallback client/format strategies automatically
         for (i in 1 until strategies.size) {
             val s = strategies[i]
             onProgress(5f, "Retrying with ${s.name}...")

@@ -14,6 +14,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
@@ -53,7 +54,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -288,7 +291,12 @@ fun PulsePlayStudioApp(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { vm.setBackgroundFromUri(it) } }
 
+    val cookiesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { vm.importCookiesUri(it) } }
+
     if (showThemeConfigurator) {
+        BackHandler { showThemeConfigurator = false }
         ConfigureThemeScreen(
             settings = settings,
             onApplyTheme = { id -> vm.applyTheme(id) },
@@ -312,12 +320,18 @@ fun PulsePlayStudioApp(
             PlaylistPickerDialog(
                 track = track,
                 playlists = playlists,
+                tracks = tracks,
                 onDismiss = { playlistPickerTrack = null },
                 onToggle = { plId -> vm.toggleTrackInPlaylist(plId, track.path) },
-                onCreateNew = { name -> vm.createPlaylist(name) }
+                onCreateNewAndAdd = { name -> vm.createPlaylistAndAddTrack(name, track.path) }
             )
         }
         return
+    }
+
+    // Pressing Back on Library / Download / Settings returns to Home instead of closing the app!
+    BackHandler(enabled = currentTab != AppTab.HOME) {
+        currentTab = AppTab.HOME
     }
 
     val visibleLibraryTabs = remember(settings.libraryTabOrder, settings.hiddenLibraryTabs) {
@@ -422,6 +436,7 @@ fun PulsePlayStudioApp(
                         onToggleLike = { vm.toggleLike(it) },
                         onAddToPlaylist = { playlistPickerTrack = it },
                         onCreatePlaylist = { vm.createPlaylist(it) },
+                        onAddTracksToPlaylist = { plId, paths -> vm.addTracksToPlaylist(plId, paths) },
                         onDeletePlaylist = { vm.deletePlaylist(it) },
                         onRemoveFromPlaylist = { plId, path -> vm.toggleTrackInPlaylist(plId, path) },
                         onDelete = { deleteConfirmTrack = it },
@@ -456,6 +471,9 @@ fun PulsePlayStudioApp(
                         onDeleteDuplicate = { vm.deleteTrackPermanently(it) },
                         onTrashDuplicate = { vm.deleteTrack(it) },
                         onCheckForUpdates = { vm.checkForAppUpdate(silent = false) },
+                        onImportCookies = { cookiesLauncher.launch(arrayOf("text/plain", "*/*")) },
+                        hasCookies = vm.hasCookies(),
+                        onClearCookies = { vm.clearCookies() },
                         onUpdateEngine = { vm.updateYtDlpEngine() },
                         onClearHistory = { vm.clearDownloadHistory() },
                         onResetStats = { vm.resetPlayStats() }
@@ -469,9 +487,10 @@ fun PulsePlayStudioApp(
         PlaylistPickerDialog(
             track = track,
             playlists = playlists,
+            tracks = tracks,
             onDismiss = { playlistPickerTrack = null },
             onToggle = { plId -> vm.toggleTrackInPlaylist(plId, track.path) },
-            onCreateNew = { name -> vm.createPlaylist(name) }
+            onCreateNewAndAdd = { name -> vm.createPlaylistAndAddTrack(name, track.path) }
         )
     }
 
@@ -693,6 +712,9 @@ private fun SettingsMenuScreen(
     onDeleteDuplicate: (LocalTrack) -> Unit,
     onTrashDuplicate: (LocalTrack) -> Unit,
     onCheckForUpdates: () -> Unit,
+    onImportCookies: () -> Unit,
+    hasCookies: Boolean,
+    onClearCookies: () -> Unit,
     onUpdateEngine: () -> Unit,
     onClearHistory: () -> Unit,
     onResetStats: () -> Unit
@@ -814,12 +836,22 @@ private fun SettingsMenuScreen(
             ) { checked -> onUpdateSettings { it.copy(downloadThumbnails = checked) } }
         }
         item { SettingsRow(Icons.Default.CloudDownload, "Check for app updates", "Download & install new PulsePlay versions directly inside the app") { onCheckForUpdates() } }
+        item {
+            SettingsRow(
+                Icons.Default.Key,
+                if (hasCookies) "YouTube cookies loaded (tap to replace)" else "Import YouTube cookies.txt (optional)",
+                if (hasCookies) "Active — helps bypass stubborn HTTP 403 errors" else "Optional fallback if YouTube blocks anonymous downloads"
+            ) { onImportCookies() }
+        }
+        if (hasCookies) {
+            item { SettingsRow(Icons.Default.NoEncryption, "Clear imported cookies", "Remove saved yt_cookies.txt") { onClearCookies() } }
+        }
         item { SettingsRow(Icons.Default.SystemUpdate, "Update yt-dlp engine", "Refresh the embedded downloader without reinstalling") { onUpdateEngine() } }
         item { SettingsRow(Icons.Default.History, "Clear download history", "Remove completed and failed download records") { onClearHistory() } }
         item { SettingsRow(Icons.Default.RestartAlt, "Reset listening stats", "Clear Last Played & Most Listened counts") { onResetStats() } }
         item {
             Text(
-                "App version 4.4",
+                "App version 4.5",
                 fontSize = 12.sp,
                 color = TextMuted,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
@@ -1123,11 +1155,13 @@ private fun DownloadScreen(
     onClearHistory: () -> Unit,
     onUpdateEngine: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     var url by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf(DownloadMode.AUDIO) }
     var audioFormat by remember { mutableStateOf(AudioFormatOption.MP3) }
     var videoQuality by remember { mutableStateOf(VideoQualityOption.Q1080) }
     var includePlaylist by remember { mutableStateOf(true) }
+    var expandedErrorJob by remember { mutableStateOf<DownloadJob?>(null) }
 
     var modeExpanded by remember { mutableStateOf(false) }
     var formatExpanded by remember { mutableStateOf(false) }
@@ -1135,7 +1169,7 @@ private fun DownloadScreen(
 
     LaunchedEffect(initialUrl) {
         if (initialUrl.isNotBlank()) {
-            url = initialUrl
+            url = initialUrl.trim()
             onConsumeUrl()
         }
     }
@@ -1157,6 +1191,21 @@ private fun DownloadScreen(
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = { Text("Paste YouTube or YouTube Music link…") },
                         leadingIcon = { Icon(Icons.Default.Link, null, tint = AccentPink) },
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (url.isNotEmpty()) {
+                                    IconButton(onClick = { url = "" }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear link", tint = TextMuted)
+                                    }
+                                } else {
+                                    IconButton(onClick = {
+                                        clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { url = it }
+                                    }) {
+                                        Icon(Icons.Default.ContentPaste, contentDescription = "Paste link", tint = AccentPurple)
+                                    }
+                                }
+                            }
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp)
                     )
@@ -1259,7 +1308,11 @@ private fun DownloadScreen(
                 }
             }
             items(jobs, key = { it.id }) { job ->
-                Card(colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark.copy(alpha = 0.92f)), shape = RoundedCornerShape(14.dp)) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark.copy(alpha = 0.92f)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = if (job.status == "error") Modifier.clickable { expandedErrorJob = job } else Modifier
+                ) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text(job.label, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
@@ -1289,6 +1342,28 @@ private fun DownloadScreen(
                 }
             }
         }
+    }
+
+    expandedErrorJob?.let { job ->
+        AlertDialog(
+            onDismissRequest = { expandedErrorJob = null },
+            title = { Text("Download Error Details") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("URL:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = AccentPink)
+                    Text(job.url, fontSize = 12.sp, color = TextPrimary)
+                    Text("Error:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFFF87171))
+                    Text(job.error ?: job.detail, fontSize = 12.sp, color = TextMuted)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString("${job.url}\n\n${job.error ?: job.detail}"))
+                    expandedErrorJob = null
+                }) { Text("Copy") }
+            },
+            confirmButton = { TextButton(onClick = { expandedErrorJob = null }) { Text("Close") } }
+        )
     }
 }
 
@@ -1441,6 +1516,7 @@ private fun LibraryScreen(
     onToggleLike: (LocalTrack) -> Unit,
     onAddToPlaylist: (LocalTrack) -> Unit,
     onCreatePlaylist: (String) -> Unit,
+    onAddTracksToPlaylist: (String, List<String>) -> Unit,
     onDeletePlaylist: (String) -> Unit,
     onRemoveFromPlaylist: (String, String) -> Unit,
     onDelete: (LocalTrack) -> Unit,
@@ -1450,6 +1526,11 @@ private fun LibraryScreen(
     var query by remember { mutableStateOf("") }
     var selectedAlbum by remember { mutableStateOf<String?>(null) }
     var selectedArtist by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = selectedAlbum != null || selectedArtist != null) {
+        selectedAlbum = null
+        selectedArtist = null
+    }
 
     val audioTracks = remember(tracks, query) {
         tracks.filter { !it.isVideo }.filter { query.isBlank() || it.title.contains(query, ignoreCase = true) || it.artist.contains(query, ignoreCase = true) }
@@ -1597,7 +1678,7 @@ private fun LibraryScreen(
                     }
                 }
             }
-            LibrarySubTab.PLAYLISTS -> PlaylistsContent(playlists, tracks, likedPaths, onCreatePlaylist, onDeletePlaylist, { list -> if (list.isNotEmpty()) onPlay(list.first(), list) }, onPlay, onAddToQueue, onRemoveFromPlaylist)
+            LibrarySubTab.PLAYLISTS -> PlaylistsContent(playlists, tracks, likedPaths, onCreatePlaylist, onAddTracksToPlaylist, onDeletePlaylist, { list -> if (list.isNotEmpty()) onPlay(list.first(), list) }, onPlay, onAddToQueue, onRemoveFromPlaylist)
             LibrarySubTab.LOCAL -> {
                 val localAudios = allFiltered.filter { !it.isVideo }
                 val localVideos = allFiltered.filter { it.isVideo }
@@ -1684,23 +1765,61 @@ private fun LocalFileRow(track: LocalTrack, onPlay: () -> Unit, onPlayNext: () -
 }
 
 @Composable
-private fun PlaylistsContent(playlists: List<UserPlaylist>, tracks: List<LocalTrack>, likedPaths: Set<String>, onCreatePlaylist: (String) -> Unit, onDeletePlaylist: (String) -> Unit, onPlayQueue: (List<LocalTrack>) -> Unit, onPlayTrack: (LocalTrack, List<LocalTrack>) -> Unit, onAddToQueue: (LocalTrack) -> Unit, onRemoveFromPlaylist: (String, String) -> Unit) {
+private fun PlaylistsContent(
+    playlists: List<UserPlaylist>,
+    tracks: List<LocalTrack>,
+    likedPaths: Set<String>,
+    onCreatePlaylist: (String) -> Unit,
+    onAddTracksToPlaylist: (String, List<String>) -> Unit,
+    onDeletePlaylist: (String) -> Unit,
+    onPlayQueue: (List<LocalTrack>) -> Unit,
+    onPlayTrack: (LocalTrack, List<LocalTrack>) -> Unit,
+    onAddToQueue: (LocalTrack) -> Unit,
+    onRemoveFromPlaylist: (String, String) -> Unit
+) {
     var showCreate by remember { mutableStateOf(false) }
+    var showBatchAdd by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
-    var selectedPlaylist by remember { mutableStateOf<UserPlaylist?>(null) }
+    var selectedPlaylistId by remember { mutableStateOf<String?>(null) }
     val likedTracks = remember(tracks, likedPaths) { tracks.filter { it.path in likedPaths } }
+    val selectedPlaylist = playlists.find { it.id == selectedPlaylistId }
+
+    BackHandler(enabled = selectedPlaylist != null) {
+        selectedPlaylistId = null
+    }
 
     selectedPlaylist?.let { pl ->
         val plTracks = pl.trackPaths.mapNotNull { path -> tracks.find { it.path == path } }
         Column(Modifier.fillMaxSize()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { selectedPlaylist = null }) { Icon(Icons.Default.ArrowBack, "Back") }
-                Text(pl.name, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                IconButton(onClick = { selectedPlaylistId = null }) { Icon(Icons.Default.ArrowBack, "Back") }
+                Text(pl.name, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 IconButton(onClick = { onPlayQueue(plTracks) }) { Icon(Icons.Default.PlayArrow, "Play all") }
-                IconButton(onClick = { onDeletePlaylist(pl.id); selectedPlaylist = null }) { Icon(Icons.Default.Delete, "Delete", tint = Color(0xFFF87171)) }
+                IconButton(onClick = { onDeletePlaylist(pl.id); selectedPlaylistId = null }) { Icon(Icons.Default.Delete, "Delete", tint = Color(0xFFF87171)) }
             }
-            Spacer(Modifier.height(8.dp))
-            if (plTracks.isEmpty()) Text("No songs yet. Tap ⋮ on any cover in All Music → Add to Playlist.", color = TextMuted)
+            Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { showBatchAdd = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPink),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.PlaylistAdd, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add songs", fontWeight = FontWeight.Bold)
+                }
+                if (plTracks.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = { onPlayQueue(plTracks.shuffled()) },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.Shuffle, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Shuffle")
+                    }
+                }
+            }
+            if (plTracks.isEmpty()) Text("No songs yet. Tap \"Add songs\" above to batch-add songs to this playlist!", color = TextMuted, fontSize = 13.sp)
             else LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(plTracks, key = { it.path }) { t ->
                     Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SurfaceDark.copy(alpha = 0.9f)).clickable { onPlayTrack(t, plTracks) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1712,6 +1831,19 @@ private fun PlaylistsContent(playlists: List<UserPlaylist>, tracks: List<LocalTr
                     }
                 }
             }
+        }
+
+        if (showBatchAdd) {
+            BatchAddSongsDialog(
+                playlistName = pl.name,
+                allAudioTracks = tracks.filter { !it.isVideo },
+                existingPaths = pl.trackPaths.toSet(),
+                onDismiss = { showBatchAdd = false },
+                onAddSelected = { paths ->
+                    onAddTracksToPlaylist(pl.id, paths)
+                    showBatchAdd = false
+                }
+            )
         }
         return
     }
@@ -1734,7 +1866,7 @@ private fun PlaylistsContent(playlists: List<UserPlaylist>, tracks: List<LocalTr
         }
         items(playlists, key = { it.id }) { pl ->
             val firstCover = pl.trackPaths.firstNotNullOfOrNull { p -> tracks.find { it.path == p }?.thumbnailPath }
-            Card(colors = CardDefaults.cardColors(containerColor = SurfaceDark.copy(alpha = 0.9f)), modifier = Modifier.fillMaxWidth().clickable { selectedPlaylist = pl }, shape = RoundedCornerShape(16.dp)) {
+            Card(colors = CardDefaults.cardColors(containerColor = SurfaceDark.copy(alpha = 0.9f)), modifier = Modifier.fillMaxWidth().clickable { selectedPlaylistId = pl.id }, shape = RoundedCornerShape(16.dp)) {
                 Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     CoverArtBox(thumbnailPath = firstCover, seed = pl.name, size = 52.dp, cornerRadius = 12.dp)
                     Spacer(Modifier.width(14.dp))
@@ -1754,6 +1886,93 @@ private fun PlaylistsContent(playlists: List<UserPlaylist>, tracks: List<LocalTr
             dismissButton = { TextButton(onClick = { showCreate = false }) { Text("Cancel") } }
         )
     }
+}
+
+@Composable
+private fun BatchAddSongsDialog(
+    playlistName: String,
+    allAudioTracks: List<LocalTrack>,
+    existingPaths: Set<String>,
+    onDismiss: () -> Unit,
+    onAddSelected: (List<String>) -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    val selected = remember { mutableStateListOf<String>() }
+    val available = remember(allAudioTracks, existingPaths, search) {
+        allAudioTracks.filter { it.path !in existingPaths }.filter {
+            search.isBlank() || it.title.contains(search, ignoreCase = true) || it.artist.contains(search, ignoreCase = true)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add songs to \"$playlistName\"", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("Search songs…") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("${selected.size} selected", fontSize = 12.sp, color = AccentPink, fontWeight = FontWeight.Bold)
+                    Row {
+                        TextButton(onClick = {
+                            selected.clear()
+                            selected.addAll(available.map { it.path })
+                        }) { Text("Select All", fontSize = 12.sp) }
+                        TextButton(onClick = { selected.clear() }) { Text("Clear", fontSize = 12.sp, color = TextMuted) }
+                    }
+                }
+                if (available.isEmpty()) {
+                    Text("No more songs available to add.", fontSize = 13.sp, color = TextMuted)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 300.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(available, key = { it.path }) { t ->
+                            val isChecked = t.path in selected
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isChecked) AccentPink.copy(alpha = 0.16f) else SurfaceVariantDark)
+                                    .clickable {
+                                        if (isChecked) selected.remove(t.path) else selected.add(t.path)
+                                    }
+                                    .padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        if (checked && t.path !in selected) selected.add(t.path)
+                                        else if (!checked) selected.remove(t.path)
+                                    }
+                                )
+                                CoverArtBox(thumbnailPath = t.thumbnailPath, seed = t.title, size = 34.dp, cornerRadius = 7.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(t.title, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                                    Text(t.artist, fontSize = 11.sp, color = TextMuted, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = {
+            Button(
+                enabled = selected.isNotEmpty(),
+                onClick = { onAddSelected(selected.toList()) },
+                colors = ButtonDefaults.buttonColors(containerColor = AccentPink)
+            ) {
+                Text("Add (${selected.size})")
+            }
+        }
+    )
 }
 
 @Composable
@@ -1827,6 +2046,18 @@ private fun FullPlayerScreen(
         else {
             val idx = ((pos.toFloat() / dur.toFloat()) * lines.size).toInt().coerceIn(0, lines.lastIndex)
             lines[idx]
+        }
+    }
+
+    // Layered Android Back Button handler:
+    // Closes Lyrics/Mix dialog -> collapses UP NEXT/LYRICS drawer -> exits Video mode -> minimizes Player!
+    BackHandler {
+        when {
+            editingLyrics -> editingLyrics = false
+            showMixDialog -> showMixDialog = false
+            activeDrawerTab != null -> activeDrawerTab = null
+            videoMode -> videoMode = false
+            else -> onClose()
         }
     }
 
@@ -2090,25 +2321,116 @@ private fun PlayerPill(icon: ImageVector, label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun PlaylistPickerDialog(track: LocalTrack, playlists: List<UserPlaylist>, onDismiss: () -> Unit, onToggle: (String) -> Unit, onCreateNew: (String) -> Unit) {
+private fun PlaylistPickerDialog(
+    track: LocalTrack,
+    playlists: List<UserPlaylist>,
+    tracks: List<LocalTrack>,
+    onDismiss: () -> Unit,
+    onToggle: (String) -> Unit,
+    onCreateNewAndAdd: (String) -> Unit
+) {
+    var showCreatePrompt by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
+
+    if (showCreatePrompt) {
+        AlertDialog(
+            onDismissRequest = { showCreatePrompt = false },
+            title = { Text("Create New Playlist") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    placeholder = { Text("e.g. Nightcore Favorites") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            dismissButton = { TextButton(onClick = { showCreatePrompt = false }) { Text("Cancel") } },
+            confirmButton = {
+                Button(
+                    enabled = newName.isNotBlank(),
+                    onClick = {
+                        onCreateNewAndAdd(newName.trim())
+                        newName = ""
+                        showCreatePrompt = false
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPink)
+                ) { Text("Create & Add") }
+            }
+        )
+        return
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add \"${track.title}\" to playlist", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                playlists.forEach { pl ->
-                    val included = track.path in pl.trackPaths
-                    Row(modifier = Modifier.fillMaxWidth().clickable { onToggle(pl.id) }.padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(pl.name)
-                        Text(if (included) "✓" else "+", color = if (included) AccentPink else TextMuted, fontWeight = FontWeight.Bold)
+        title = {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Add to playlist", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                // If playlists already exist, show crisp "+" button RIGHT ABOVE the playlist list!
+                if (playlists.isNotEmpty()) {
+                    IconButton(
+                        onClick = { showCreatePrompt = true },
+                        modifier = Modifier.size(34.dp).clip(CircleShape).background(AccentPink)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "New playlist", tint = Color.White, modifier = Modifier.size(20.dp))
                     }
                 }
-                OutlinedTextField(value = newName, onValueChange = { newName = it }, placeholder = { Text("New playlist name…") }, singleLine = true)
             }
         },
-        confirmButton = { TextButton(onClick = { if (newName.isNotBlank()) { onCreateNew(newName); newName = "" } else onDismiss() }) { Text(if (newName.isNotBlank()) "Create" else "Done") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+        text = {
+            if (playlists.isEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(Icons.Default.QueueMusic, null, tint = TextMuted, modifier = Modifier.size(44.dp))
+                    Text("No playlists", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
+                    Button(
+                        onClick = { showCreatePrompt = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentPink),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Create new playlist", fontWeight = FontWeight.Bold)
+                    }
+                }
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(playlists, key = { it.id }) { pl ->
+                        val included = track.path in pl.trackPaths
+                        val firstCover = pl.trackPaths.firstNotNullOfOrNull { p -> tracks.find { it.path == p }?.thumbnailPath }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (included) AccentPink.copy(alpha = 0.2f) else SurfaceVariantDark)
+                                .border(1.dp, if (included) AccentPink else Color.White.copy(alpha = 0.1f), RoundedCornerShape(12.dp))
+                                .clickable { onToggle(pl.id) }
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CoverArtBox(thumbnailPath = firstCover, seed = pl.name, size = 40.dp, cornerRadius = 8.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(pl.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = TextPrimary)
+                                Text("${pl.trackPaths.size} song${if (pl.trackPaths.size == 1) "" else "s"}", fontSize = 11.sp, color = TextMuted)
+                            }
+                            Text(
+                                if (included) "✓ Added" else "+ Add",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (included) AccentPink else TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done", color = AccentPink, fontWeight = FontWeight.Bold) } }
     )
 }
 

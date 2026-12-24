@@ -282,6 +282,26 @@ class StorageManager(context: Context) {
         return src.renameTo(dst) || (src.copyTo(dst, overwrite = true).let { deleteFromPhoneStorage(track) })
     }
 
+    fun getMediaStoreUriFor(track: LocalTrack): Uri? {
+        val baseUri = if (track.isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        return try {
+            appContext.contentResolver.query(
+                baseUri,
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.DATA} = ?",
+                arrayOf(track.path),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    Uri.withAppendedPath(baseUri, id.toString())
+                } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun deleteFromPhoneStorage(track: LocalTrack): Boolean {
         var deleted = false
         val file = File(track.path)
@@ -303,7 +323,7 @@ class StorageManager(context: Context) {
             val tf = File(tp)
             if (tf.exists() && tf.parentFile == thumbCacheDir) tf.delete()
         }
-        return deleted
+        return deleted && !File(track.path).exists()
     }
 
     fun restoreFromTrash(file: File): Boolean {

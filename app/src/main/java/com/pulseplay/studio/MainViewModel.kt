@@ -3,6 +3,8 @@ package com.pulseplay.studio
 import android.app.Application
 import android.content.ComponentName
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -18,6 +20,8 @@ import com.pulseplay.studio.downloader.DownloadService
 import com.pulseplay.studio.downloader.MediaDownloader
 import com.pulseplay.studio.player.PlaybackService
 import com.pulseplay.studio.player.PulsePlayWidgetProvider
+import com.pulseplay.studio.updater.AppUpdateInfo
+import com.pulseplay.studio.updater.AppUpdater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -99,6 +103,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
+    val availableUpdate: StateFlow<AppUpdateInfo?> = _availableUpdate.asStateFlow()
+
+    private val _updateProgress = MutableStateFlow<Float?>(null)
+    val updateProgress: StateFlow<Float?> = _updateProgress.asStateFlow()
+
+    private val _pendingDeleteRequest = MutableStateFlow<Pair<LocalTrack, android.content.IntentSender>?>(null)
+    val pendingDeleteRequest: StateFlow<Pair<LocalTrack, android.content.IntentSender>?> = _pendingDeleteRequest.asStateFlow()
 
     init {
         val savedHistory = storage.loadDownloadHistory()
@@ -564,16 +577,90 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteTrack(track: LocalTrack) {
         viewModelScope.launch(Dispatchers.IO) {
             storage.moveToTrash(track)
-            refreshLibrary()
+            removeTrackLocallyAndRefresh(track)
             _statusMessage.value = "Moved \"${track.title}\" to Trash"
         }
     }
 
     fun deleteTrackPermanently(track: LocalTrack) {
         viewModelScope.launch(Dispatchers.IO) {
-            storage.deleteFromPhoneStorage(track)
-            refreshLibrary()
-            _statusMessage.value = "Deleted \"${track.title}\" from phone storage"
+            val ok = storage.deleteFromPhoneStorage(track)
+            if (ok) {
+                removeTrackLocallyAndRefresh(track)
+                _statusMessage.value = "Deleted \"${track.title}\" from phone storage"
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Scoped storage: trigger native Android 11+ system delete confirmation!
+                val uri = storage.getMediaStoreUriFor(track)
+                if (uri != null) {
+                    val sender = MediaStore.createDeleteRequest(
+                        getApplication<Application>().contentResolver,
+                        listOf(uri)
+                    ).intentSender
+                    _pendingDeleteRequest.value = track to sender
+                } else {
+                    _statusMessage.value = "Could not delete file — try deleting in Files app"
+                }
+            } else {
+                _statusMessage.value = "Could not delete file"
+            }
+        }
+    }
+
+    fun onSystemDeleteConfirmed(track: LocalTrack) {
+        _pendingDeleteRequest.value = null
+        removeTrackLocallyAndRefresh(track)
+        _statusMessage.value = "Deleted \"${track.title}\" from phone storage"
+    }
+
+    fun clearPendingDelete() {
+        _pendingDeleteRequest.value = null
+    }
+
+    private fun removeTrackLocallyAndRefresh(track: LocalTrack) {
+        val remaining = _tracks.value.filterNot { it.path == track.path }
+        _tracks.value = remaining
+        _duplicates.value = storage.findDuplicateGroups(remaining)
+        storage.saveCachedTracks(remaining)
+        _trashFiles.value = storage.scanTrash()
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val currentCode = try {
+                val pInfo = app.packageManager.getPackageInfo(app.packageName, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pInfo.longVersionCode.toInt()
+                else @Suppress("DEPRECATION") pInfo.versionCode
+            } catch (_: Exception) {
+                44
+            }
+            val update = AppUpdater.checkForUpdate(currentCode)
+            if (update != null) {
+                _availableUpdate.value = update
+            } else if (!silent) {
+                _statusMessage.value = "You're already on the latest version!"
+            }
+        }
+    }
+
+    fun dismissUpdate() {
+        _availableUpdate.value = null
+        _updateProgress.value = null
+    }
+
+    fun downloadAndInstallUpdate(update: AppUpdateInfo) {
+        viewModelScope.launch {
+            _updateProgress.value = 0f
+            val apk = AppUpdater.downloadApk(getApplication(), update.apkUrl) { pct ->
+                _updateProgress.value = pct
+            }
+            _updateProgress.value = null
+            if (apk != null) {
+                _availableUpdate.value = null
+                AppUpdater.installApk(getApplication(), apk)
+            } else {
+                _statusMessage.value = "Update download failed — check internet"
+            }
         }
     }
 

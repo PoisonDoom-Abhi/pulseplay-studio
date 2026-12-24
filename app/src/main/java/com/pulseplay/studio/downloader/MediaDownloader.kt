@@ -15,9 +15,13 @@ class MediaDownloader(
 ) {
     private val mediaExts = setOf("mp3", "m4a", "wav", "flac", "opus", "ogg", "mp4", "mkv", "webm")
 
-    fun updateEngine(): Result<String> {
+    @Volatile
+    private var updatedNightlyThisSession = false
+
+    fun updateEngine(nightly: Boolean = true): Result<String> {
         return try {
-            val status = YoutubeDL.getInstance().updateYoutubeDL(context)
+            val channel = if (nightly) YoutubeDL.UpdateChannel._NIGHTLY else YoutubeDL.UpdateChannel._STABLE
+            val status = YoutubeDL.getInstance().updateYoutubeDL(context, channel)
             Result.success(status?.name ?: "Updated")
         } catch (e: Exception) {
             Result.failure(e)
@@ -43,75 +47,44 @@ class MediaDownloader(
         return dir.walkTopDown().count { it.isFile && it.extension.lowercase() in mediaExts }
     }
 
-    private fun buildRequest(
-        cleanUrl: String,
-        outDir: File,
-        mode: DownloadMode,
-        audioFormat: AudioFormatOption,
-        videoQuality: VideoQualityOption,
-        includePlaylist: Boolean,
-        downloadThumbnails: Boolean,
-        fallbackAttempt: Boolean
-    ): YoutubeDLRequest {
-        val isPlaylistUrl = cleanUrl.contains("list=")
-        val request = YoutubeDLRequest(cleanUrl)
+    private data class Strategy(
+        val name: String,
+        val clientArg: String?,
+        val audioFormat: String,
+        val videoFormat: String,
+        val allowThumb: Boolean,
+        val allowMetadata: Boolean
+    )
 
-        if (includePlaylist && isPlaylistUrl) {
-            request.addOption(
-                "-o",
-                "${outDir.absolutePath}/%(playlist_title|Playlist)s/%(playlist_index)02d - %(title).90s.%(ext)s"
+    private fun buildStrategies(videoQuality: VideoQualityOption): List<Strategy> {
+        val h = videoQuality.maxHeight
+        val primaryVid = if (h == null) "bv*+ba/b/best" else "bv*[height<=$h]+ba/b[height<=$h]/b/best"
+        return listOf(
+            Strategy(
+                name = "Standard",
+                clientArg = null,
+                audioFormat = "ba/bestaudio/b/best",
+                videoFormat = primaryVid,
+                allowThumb = true,
+                allowMetadata = true
+            ),
+            Strategy(
+                name = "Android VR",
+                clientArg = "youtube:player_client=android_vr,ios",
+                audioFormat = "b/ba/best",
+                videoFormat = "b/best",
+                allowThumb = false,
+                allowMetadata = false
+            ),
+            Strategy(
+                name = "Mobile Web fallback",
+                clientArg = "youtube:player_client=mweb,web_embedded",
+                audioFormat = "18/b/ba",
+                videoFormat = "18/b",
+                allowThumb = false,
+                allowMetadata = false
             )
-            request.addOption("--yes-playlist")
-            request.addOption("--ignore-errors")
-            request.addOption("--skip-unavailable-fragments")
-            request.addOption("--no-abort-on-error")
-        } else {
-            request.addOption("-o", "${outDir.absolutePath}/%(title).100s.%(ext)s")
-            request.addOption("--no-playlist")
-        }
-
-        // Default client avoids the brittle android,ios "Requested format is not available" error.
-        // On fallbackAttempt, force combined stream via web/tv client.
-        if (fallbackAttempt) {
-            request.addOption("--extractor-args", "youtube:player_client=tv,web,android")
-        }
-
-        request.addOption("--newline")
-        request.addOption("--no-warnings")
-        request.addOption("--socket-timeout", "25")
-        request.addOption("--concurrent-fragments", "4")
-        request.addOption("--no-mtime")
-        request.addOption("--retries", "3")
-        request.addOption("--fragment-retries", "3")
-
-        if (downloadThumbnails && !fallbackAttempt) {
-            request.addOption("--write-thumbnail")
-        }
-
-        if (mode == DownloadMode.AUDIO) {
-            // ba/b works whether YouTube serves audio-only OR combined muxed streams.
-            request.addOption("-f", if (fallbackAttempt) "b/bestaudio/best" else "ba/bestaudio/b/best")
-            request.addOption("-x")
-            request.addOption("--audio-format", audioFormat.ext)
-            if (audioFormat == AudioFormatOption.MP3 || audioFormat == AudioFormatOption.M4A) {
-                request.addOption("--audio-quality", "0")
-            }
-            if (audioFormat != AudioFormatOption.WAV && !fallbackAttempt) {
-                request.addOption("--embed-metadata")
-            }
-        } else {
-            val fmt = if (fallbackAttempt) {
-                "b/best"
-            } else {
-                when (val h = videoQuality.maxHeight) {
-                    null -> "bv*+ba/b/best"
-                    else -> "bv*[height<=$h]+ba/b[height<=$h]/b/best"
-                }
-            }
-            request.addOption("-f", fmt)
-            request.addOption("--merge-output-format", "mp4")
-        }
-        return request
+        )
     }
 
     fun download(
@@ -130,18 +103,64 @@ class MediaDownloader(
         if (!outDir.exists()) outDir.mkdirs()
         val beforeCount = countMediaFiles(outDir)
         val cleanUrl = normalizeUrl(url)
+        val isPlaylistUrl = cleanUrl.contains("list=")
 
-        fun runAttempt(fallback: Boolean): Result<String> {
+        fun executeStrategy(strategy: Strategy): Result<String> {
+            val request = YoutubeDLRequest(cleanUrl)
+
+            if (includePlaylist && isPlaylistUrl) {
+                request.addOption(
+                    "-o",
+                    "${outDir.absolutePath}/%(playlist_title|Playlist)s/%(playlist_index)02d - %(title).90s.%(ext)s"
+                )
+                request.addOption("--yes-playlist")
+                request.addOption("--ignore-errors")
+                request.addOption("--skip-unavailable-fragments")
+                request.addOption("--no-abort-on-error")
+            } else {
+                request.addOption("-o", "${outDir.absolutePath}/%(title).100s.%(ext)s")
+                request.addOption("--no-playlist")
+            }
+
+            strategy.clientArg?.let { request.addOption("--extractor-args", it) }
+
+            request.addOption("--newline")
+            request.addOption("--no-warnings")
+            request.addOption("--geo-bypass")
+            request.addOption("--http-chunk-size", "10M")
+            request.addOption("--socket-timeout", "25")
+            request.addOption("--concurrent-fragments", "4")
+            request.addOption("--no-mtime")
+            request.addOption("--retries", "3")
+            request.addOption("--fragment-retries", "3")
+            request.addOption("--force-overwrites")
+
+            if (downloadThumbnails && strategy.allowThumb) {
+                request.addOption("--write-thumbnail")
+            }
+
+            if (mode == DownloadMode.AUDIO) {
+                request.addOption("-f", strategy.audioFormat)
+                request.addOption("-x")
+                request.addOption("--audio-format", audioFormat.ext)
+                if (audioFormat == AudioFormatOption.MP3 || audioFormat == AudioFormatOption.M4A) {
+                    request.addOption("--audio-quality", "0")
+                }
+                if (audioFormat != AudioFormatOption.WAV && strategy.allowMetadata) {
+                    request.addOption("--embed-metadata")
+                }
+            } else {
+                request.addOption("-f", strategy.videoFormat)
+                request.addOption("--merge-output-format", "mp4")
+            }
+
             var lastErrorLine = ""
             var currentItem = 0
             var totalItems = 0
             val itemRegex = Regex("""Downloading item (\d+) of (\d+)""")
-            val req = buildRequest(
-                cleanUrl, outDir, mode, audioFormat, videoQuality,
-                includePlaylist, downloadThumbnails, fallback
-            )
+
             return try {
-                YoutubeDL.getInstance().execute(req, processId) { progress, etaInSeconds, line ->
+                YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
                     val rawLine = line.trim()
                     if (rawLine.startsWith("ERROR:")) {
                         lastErrorLine = rawLine
@@ -191,23 +210,35 @@ class MediaDownloader(
                 val added = (countMediaFiles(outDir) - beforeCount).coerceAtLeast(0)
                 if (added > 0) {
                     onItemComplete()
-                    Result.success("Saved $added file(s) to ${outDir.name}/ (skipped unavailable items)")
+                    Result.success("Saved $added file(s) to ${outDir.name}/ (skipped unavailable)")
                 } else {
-                    val msg = lastErrorLine.ifBlank { e.message ?: "Download failed" }
-                    Result.failure(RuntimeException(msg, e))
+                    Result.failure(RuntimeException(lastErrorLine.ifBlank { e.message ?: "Download failed" }, e))
                 }
             }
         }
 
-        val first = runAttempt(fallback = false)
-        if (first.isSuccess) return first
+        val strategies = buildStrategies(videoQuality)
+        var lastResult = executeStrategy(strategies[0])
+        if (lastResult.isSuccess) return lastResult
 
-        val errMsg = first.exceptionOrNull()?.message.orEmpty()
-        // Auto-retry with fallback format/client when YouTube rejects the primary format
-        if (errMsg.contains("format", ignoreCase = true) || errMsg.contains("not available", ignoreCase = true)) {
-            onProgress(0f, "Retrying with compatible format...")
-            return runAttempt(fallback = true)
+        // On 403 Forbidden or format rejection, auto-update yt-dlp to NIGHTLY once per session!
+        val firstErr = lastResult.exceptionOrNull()?.message.orEmpty()
+        if (!updatedNightlyThisSession && (firstErr.contains("403", true) || firstErr.contains("format", true) || firstErr.contains("Forbidden", true))) {
+            onProgress(5f, "Updating yt-dlp nightly for 403 fix...")
+            updateEngine(nightly = true)
+            updatedNightlyThisSession = true
+            lastResult = executeStrategy(strategies[0])
+            if (lastResult.isSuccess) return lastResult
         }
-        return first
+
+        // Try remaining fallback client/format strategies automatically
+        for (i in 1 until strategies.size) {
+            val s = strategies[i]
+            onProgress(5f, "Retrying with ${s.name}...")
+            lastResult = executeStrategy(s)
+            if (lastResult.isSuccess) return lastResult
+        }
+
+        return lastResult
     }
 }

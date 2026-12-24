@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -29,17 +32,30 @@ jobs:
         with:
           packages: platform-tools
 
+      - name: Compute versionCode
+        id: ver
+        run: echo "code=$((40 + ${{ github.run_number }}))" >> "$GITHUB_OUTPUT"
+
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon -PverCode=$((40 + ${{ github.run_number }}))
+        run: gradle assembleDebug --no-daemon -PverCode=${{ steps.ver.outputs.code }}
 
       - name: Rename APK for clarity
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/PulsePlayStudio-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/PulsePlayStudio.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PulsePlayStudio-APK
-          path: dist/PulsePlayStudio-debug.apk
+          path: dist/PulsePlayStudio.apk
           retention-days: 30
+
+      - name: Publish GitHub Release for In-App Updates
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v4.4-b${{ steps.ver.outputs.code }}
+          name: PulsePlay Studio v4.4 (Build ${{ steps.ver.outputs.code }})
+          body: "Automatic release for in-app updates in PulsePlay Studio."
+          files: dist/PulsePlayStudio.apk
+          make_latest: "true"

@@ -16,6 +16,7 @@ import androidx.media3.ui.PlayerView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
@@ -222,6 +223,31 @@ fun PulsePlayStudioApp(
     val isPlaying by vm.isPlaying.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
 
+    val pendingDelete by vm.pendingDeleteRequest.collectAsState()
+    val availableUpdate by vm.availableUpdate.collectAsState()
+    val updateProgress by vm.updateProgress.collectAsState()
+
+    val deleteSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val track = pendingDelete?.first
+        if (result.resultCode == android.app.Activity.RESULT_OK && track != null) {
+            vm.onSystemDeleteConfirmed(track)
+        } else {
+            vm.clearPendingDelete()
+        }
+    }
+
+    LaunchedEffect(pendingDelete) {
+        pendingDelete?.let { (_, sender) ->
+            deleteSenderLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        vm.checkForAppUpdate(silent = true)
+    }
+
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(statusMessage) {
         statusMessage?.let {
@@ -427,7 +453,9 @@ fun PulsePlayStudioApp(
                         onRestoreTrash = { vm.restoreTrashFile(it) },
                         onDeleteTrashPermanent = { vm.deleteTrashFilePermanently(it) },
                         onEmptyTrash = { vm.emptyTrash() },
-                        onDeleteDuplicate = { deleteConfirmTrack = it },
+                        onDeleteDuplicate = { vm.deleteTrackPermanently(it) },
+                        onTrashDuplicate = { vm.deleteTrack(it) },
+                        onCheckForUpdates = { vm.checkForAppUpdate(silent = false) },
                         onUpdateEngine = { vm.updateYtDlpEngine() },
                         onClearHistory = { vm.clearDownloadHistory() },
                         onResetStats = { vm.resetPlayStats() }
@@ -463,6 +491,42 @@ fun PulsePlayStudioApp(
                     vm.deleteTrackPermanently(track)
                     deleteConfirmTrack = null
                 }) { Text("Delete from Phone", color = Color(0xFFF87171), fontWeight = FontWeight.Bold) }
+            }
+        )
+    }
+
+    availableUpdate?.let { update ->
+        AlertDialog(
+            onDismissRequest = { if (updateProgress == null) vm.dismissUpdate() },
+            title = { Text("Update Available: ${update.tagName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "${update.title} (${formatSize(update.sizeBytes)})\nInstall directly inside the app — your songs, playlists & themes stay intact.",
+                        fontSize = 13.sp,
+                        color = TextMuted
+                    )
+                    updateProgress?.let { p ->
+                        LinearProgressIndicator(
+                            progress = { p },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                            color = AccentPink
+                        )
+                        Text("Downloading update: ${(p * 100).toInt()}%", fontSize = 12.sp, color = AccentPink)
+                    }
+                }
+            },
+            dismissButton = {
+                if (updateProgress == null) {
+                    TextButton(onClick = { vm.dismissUpdate() }) { Text("Later") }
+                }
+            },
+            confirmButton = {
+                if (updateProgress == null) {
+                    TextButton(onClick = { vm.downloadAndInstallUpdate(update) }) {
+                        Text("Download & Install", color = AccentPink, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         )
     }
@@ -627,6 +691,8 @@ private fun SettingsMenuScreen(
     onDeleteTrashPermanent: (File) -> Unit,
     onEmptyTrash: () -> Unit,
     onDeleteDuplicate: (LocalTrack) -> Unit,
+    onTrashDuplicate: (LocalTrack) -> Unit,
+    onCheckForUpdates: () -> Unit,
     onUpdateEngine: () -> Unit,
     onClearHistory: () -> Unit,
     onResetStats: () -> Unit
@@ -747,12 +813,13 @@ private fun SettingsMenuScreen(
                 settings.downloadThumbnails
             ) { checked -> onUpdateSettings { it.copy(downloadThumbnails = checked) } }
         }
+        item { SettingsRow(Icons.Default.CloudDownload, "Check for app updates", "Download & install new PulsePlay versions directly inside the app") { onCheckForUpdates() } }
         item { SettingsRow(Icons.Default.SystemUpdate, "Update yt-dlp engine", "Refresh the embedded downloader without reinstalling") { onUpdateEngine() } }
         item { SettingsRow(Icons.Default.History, "Clear download history", "Remove completed and failed download records") { onClearHistory() } }
         item { SettingsRow(Icons.Default.RestartAlt, "Reset listening stats", "Clear Last Played & Most Listened counts") { onResetStats() } }
         item {
             Text(
-                "App version 4.3",
+                "App version 4.4",
                 fontSize = 12.sp,
                 color = TextMuted,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
@@ -804,19 +871,27 @@ private fun SettingsMenuScreen(
     if (showDuplicatesDialog) {
         AlertDialog(
             onDismissRequest = { showDuplicatesDialog = false },
-            title = { Text("Duplicate Songs") },
+            title = { Text("Duplicate Songs (${duplicates.size} group${if (duplicates.size == 1) "" else "s"})") },
             text = {
                 if (duplicates.isEmpty()) {
-                    Text("No duplicate song titles found in your library!", color = TextMuted)
+                    Text("No duplicate song titles left in your library!", color = Color(0xFF86EFAC))
                 } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 300.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(duplicates) { group ->
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(duplicates, key = { it.first().id }) { group ->
                             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(SurfaceVariantDark).padding(10.dp)) {
-                                Text(group.first().title, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("${group.first().title} (${group.size} copies)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 group.forEach { t ->
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text("${t.format} · ${formatSize(t.sizeBytes)}", fontSize = 11.sp, color = TextMuted)
-                                        TextButton(onClick = { onDeleteDuplicate(t) }) { Text("Trash", color = Color(0xFFF87171), fontSize = 11.sp) }
+                                        Text(
+                                            "${t.folderLabel} · ${t.format} · ${formatSize(t.sizeBytes)}",
+                                            fontSize = 11.sp,
+                                            color = TextMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { onTrashDuplicate(t) }) { Text("Trash", fontSize = 11.sp) }
+                                        TextButton(onClick = { onDeleteDuplicate(t) }) { Text("Delete", color = Color(0xFFF87171), fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                                     }
                                 }
                             }

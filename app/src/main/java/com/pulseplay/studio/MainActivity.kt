@@ -2547,8 +2547,78 @@ private fun FullPlayerScreen(
                                     }
                                 }
                             } else {
-                                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-                                    Text(lyrics, fontSize = 18.sp, lineHeight = 28.sp, color = TextPrimary, fontWeight = FontWeight.Medium)
+                                // YouTube Music–style tappable synced lyrics!
+                                val parsedLines = remember(lyrics) {
+                                    val tsRegex = Regex("""^\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]\s*(.*)$""")
+                                    lyrics.lines().mapNotNull { raw ->
+                                        val trimmed = raw.trim()
+                                        if (trimmed.isBlank()) return@mapNotNull null
+                                        val m = tsRegex.find(trimmed)
+                                        if (m != null) {
+                                            val min = m.groupValues[1].toLongOrNull() ?: 0L
+                                            val sec = m.groupValues[2].toLongOrNull() ?: 0L
+                                            val fracStr = m.groupValues[3]
+                                            val msPart = when (fracStr.length) {
+                                                1 -> (fracStr.toLongOrNull() ?: 0L) * 100L
+                                                2 -> (fracStr.toLongOrNull() ?: 0L) * 10L
+                                                3 -> fracStr.toLongOrNull() ?: 0L
+                                                else -> 0L
+                                            }
+                                            val text = m.groupValues[4].trim()
+                                            if (text.isBlank()) null else (min * 60_000L + sec * 1_000L + msPart) to text
+                                        } else {
+                                            null to trimmed
+                                        }
+                                    }
+                                }
+                                val hasTimestamps = remember(parsedLines) { parsedLines.any { it.first != null } }
+                                val activeIdx = remember(parsedLines, pos, dur) {
+                                    if (parsedLines.isEmpty()) -1
+                                    else if (hasTimestamps) {
+                                        parsedLines.indexOfLast { it.first != null && pos >= it.first!! }
+                                    } else if (dur > 0L) {
+                                        ((pos.toFloat() / dur.toFloat()) * parsedLines.size).toInt().coerceIn(0, parsedLines.lastIndex)
+                                    } else -1
+                                }
+
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize().padding(vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    itemsIndexed(parsedLines) { idx, (tsMs, text) ->
+                                        val isActive = idx == activeIdx
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(if (isActive) AccentPink.copy(alpha = 0.2f) else Color.Transparent)
+                                                .clickable {
+                                                    val targetMs = tsMs ?: if (dur > 0L && parsedLines.isNotEmpty()) {
+                                                        (idx.toFloat() / parsedLines.size.toFloat() * dur).toLong()
+                                                    } else null
+                                                    if (targetMs != null) vm.seekTo(targetMs)
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = text,
+                                                fontSize = if (isActive) 19.sp else 16.sp,
+                                                lineHeight = 25.sp,
+                                                color = if (isActive) Color.White else TextMuted,
+                                                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Medium,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (tsMs != null) {
+                                                Text(
+                                                    text = formatMs(tsMs),
+                                                    fontSize = 11.sp,
+                                                    color = if (isActive) AccentPink else TextMuted.copy(alpha = 0.7f),
+                                                    modifier = Modifier.padding(start = 8.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

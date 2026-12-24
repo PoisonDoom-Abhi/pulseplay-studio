@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.PulsePlayStudio" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#09090D</item>
+        <item name="android:statusBarColor">#09090D</item>
+        <item name="android:navigationBarColor">#0E0E14</item>
+    </style>
+</resources>

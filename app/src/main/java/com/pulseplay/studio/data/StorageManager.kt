@@ -1,0 +1,436 @@
+package com.pulseplay.studio.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+class StorageManager(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("pulseplay_store", Context.MODE_PRIVATE)
+
+    val audioDir: File
+        get() = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "Music").apply {
+            if (!exists()) mkdirs()
+        }
+
+    val videoDir: File
+        get() = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "Videos").apply {
+            if (!exists()) mkdirs()
+        }
+
+    val trashDir: File
+        get() = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, ".trash").apply {
+            if (!exists()) mkdirs()
+        }
+
+    private val thumbCacheDir: File
+        get() = File(appContext.cacheDir, "covers").apply {
+            if (!exists()) mkdirs()
+        }
+
+    private val bgFile: File
+        get() = File(appContext.filesDir, "custom_background.jpg")
+
+    private val audioExtensions = setOf("mp3", "m4a", "wav", "flac", "opus", "ogg")
+    private val videoExtensions = setOf("mp4", "mkv", "webm")
+    private val imageExtensions = setOf("jpg", "jpeg", "png", "webp")
+
+    fun scanAllFolders(): List<String> {
+        val folders = mutableSetOf("Music", "Videos")
+        audioDir.listFiles()?.filter { it.isDirectory }?.forEach { folders.add("Music/${it.name}") }
+        videoDir.listFiles()?.filter { it.isDirectory }?.forEach { folders.add("Videos/${it.name}") }
+        return folders.sorted()
+    }
+
+    fun scanTracks(excludedFolders: Set<String> = emptySet(), hideShort: Boolean = false): List<LocalTrack> {
+        val tracks = mutableListOf<LocalTrack>()
+        audioDir.walkTopDown().filter { it.isFile && it.extension.lowercase() in audioExtensions }.forEach { file ->
+            val album = file.parentFile?.let { parent ->
+                if (parent == audioDir) "Singles" else parent.name
+            } ?: "Singles"
+            val relFolder = if (album == "Singles") "Music" else "Music/$album"
+            if (relFolder in excludedFolders) return@forEach
+            if (hideShort && file.length() < 350_000L) return@forEach
+
+            val (artist, title) = parseName(file.nameWithoutExtension)
+            val thumb = findThumbnailFor(file)
+            tracks.add(
+                LocalTrack(
+                    id = file.absolutePath,
+                    title = title,
+                    artist = artist,
+                    path = file.absolutePath,
+                    format = file.extension.uppercase(),
+                    sizeBytes = file.length(),
+                    isVideo = false,
+                    addedAt = file.lastModified(),
+                    thumbnailPath = thumb,
+                    folderLabel = relFolder,
+                    albumName = album
+                )
+            )
+        }
+        videoDir.walkTopDown().filter { it.isFile && it.extension.lowercase() in videoExtensions }.forEach { file ->
+            val album = file.parentFile?.let { parent ->
+                if (parent == videoDir) "Videos" else parent.name
+            } ?: "Videos"
+            val relFolder = if (album == "Videos") "Videos" else "Videos/$album"
+            if (relFolder in excludedFolders) return@forEach
+
+            val (artist, title) = parseName(file.nameWithoutExtension)
+            val thumb = findThumbnailFor(file)
+            tracks.add(
+                LocalTrack(
+                    id = file.absolutePath,
+                    title = title,
+                    artist = artist,
+                    path = file.absolutePath,
+                    format = file.extension.uppercase(),
+                    sizeBytes = file.length(),
+                    isVideo = true,
+                    addedAt = file.lastModified(),
+                    thumbnailPath = thumb,
+                    folderLabel = relFolder,
+                    albumName = album
+                )
+            )
+        }
+        return tracks.sortedByDescending { it.addedAt }
+    }
+
+    fun scanTrash(): List<File> {
+        return trashDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
+    }
+
+    fun moveToTrash(track: LocalTrack): Boolean {
+        val src = File(track.path)
+        if (!src.exists()) return false
+        val dst = File(trashDir, "${System.currentTimeMillis()}_${src.name}")
+        return src.renameTo(dst) || (src.copyTo(dst, overwrite = true).let { src.delete() })
+    }
+
+    fun restoreFromTrash(file: File): Boolean {
+        val cleanName = file.name.replace(Regex("^\\d+_"), "")
+        val isVideo = file.extension.lowercase() in videoExtensions
+        val dst = File(if (isVideo) videoDir else audioDir, cleanName)
+        return file.renameTo(dst) || (file.copyTo(dst, overwrite = true).let { file.delete() })
+    }
+
+    fun deletePermanently(file: File): Boolean {
+        return if (file.exists()) file.delete() else false
+    }
+
+    fun emptyTrash() {
+        trashDir.listFiles()?.forEach { it.delete() }
+    }
+
+    fun findDuplicateGroups(tracks: List<LocalTrack>): List<List<LocalTrack>> {
+        return tracks
+            .filter { !it.isVideo }
+            .groupBy { it.title.lowercase().replace(Regex("[^a-z0-9]"), "") }
+            .filter { it.key.isNotBlank() && it.value.size > 1 }
+            .values
+            .toList()
+    }
+
+    // --- Custom Background Wallpaper ---
+    fun saveBackgroundFromUri(uri: Uri): String? {
+        return try {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(bgFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            bgFile.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun clearBackground() {
+        if (bgFile.exists()) bgFile.delete()
+    }
+
+    private fun findThumbnailFor(mediaFile: File): String? {
+        val dir = mediaFile.parentFile ?: return null
+        val base = mediaFile.nameWithoutExtension
+        for (ext in imageExtensions) {
+            val sidecar = File(dir, "$base.$ext")
+            if (sidecar.exists() && sidecar.length() > 100) return sidecar.absolutePath
+        }
+        val key = mediaFile.absolutePath.hashCode().toUInt().toString(16)
+        val cached = File(thumbCacheDir, "$key.jpg")
+        if (cached.exists() && cached.length() > 100) return cached.absolutePath
+
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(mediaFile.absolutePath)
+            val art = mmr.embeddedPicture
+            if (art != null && art.isNotEmpty()) {
+                val bmp = BitmapFactory.decodeByteArray(art, 0, art.size)
+                if (bmp != null) {
+                    FileOutputStream(cached).use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                    }
+                    bmp.recycle()
+                    cached.absolutePath
+                } else null
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { mmr.release() } catch (_: Exception) {}
+        }
+    }
+
+    // --- Settings ---
+    fun loadSettings(): AppSettings {
+        val speedName = prefs.getString("pref_default_speed", SpeedMode.NORMAL.name)
+        val speed = SpeedMode.entries.find { it.name == speedName } ?: SpeedMode.NORMAL
+        val focusName = prefs.getString("pref_audio_focus", AudioFocusBehavior.PAUSE_DUCK.name)
+        val focus = AudioFocusBehavior.entries.find { it.name == focusName } ?: AudioFocusBehavior.PAUSE_DUCK
+        val bgPath = prefs.getString("pref_bg_path", null)?.takeIf { File(it).exists() }
+
+        val orderRaw = prefs.getString("pref_tab_order", null)
+        val defaultOrder = LibrarySubTab.entries.map { it.id }
+        val tabOrder = if (orderRaw.isNullOrBlank()) defaultOrder else {
+            orderRaw.split(",").filter { LibrarySubTab.fromId(it) != null }.let { parsed ->
+                parsed + defaultOrder.filterNot { it in parsed }
+            }
+        }
+
+        return AppSettings(
+            themeId = prefs.getString("pref_theme_id", ThemeAccent.VIOLET.id) ?: ThemeAccent.VIOLET.id,
+            backgroundImagePath = bgPath,
+            backgroundDim = prefs.getFloat("pref_bg_dim", 0.62f),
+            continueInBackground = prefs.getBoolean("pref_continue_bg", true),
+            autoPlayNext = prefs.getBoolean("pref_autoplay_next", true),
+            audioFocusBehavior = focus,
+            downloadThumbnails = prefs.getBoolean("pref_dl_thumbs", true),
+            fastAndroidClient = prefs.getBoolean("pref_fast_android", true),
+            hideShortTracks = prefs.getBoolean("pref_hide_short", false),
+            defaultSpeedMode = speed,
+            excludedFolders = prefs.getStringSet("pref_excluded_folders", emptySet())?.toSet() ?: emptySet(),
+            libraryTabOrder = tabOrder,
+            hiddenLibraryTabs = prefs.getStringSet("pref_hidden_tabs", emptySet())?.toSet() ?: emptySet()
+        )
+    }
+
+    fun saveSettings(s: AppSettings) {
+        prefs.edit()
+            .putString("pref_theme_id", s.themeId)
+            .putString("pref_bg_path", s.backgroundImagePath)
+            .putFloat("pref_bg_dim", s.backgroundDim)
+            .putBoolean("pref_continue_bg", s.continueInBackground)
+            .putBoolean("pref_autoplay_next", s.autoPlayNext)
+            .putString("pref_audio_focus", s.audioFocusBehavior.name)
+            .putBoolean("pref_dl_thumbs", s.downloadThumbnails)
+            .putBoolean("pref_fast_android", s.fastAndroidClient)
+            .putBoolean("pref_hide_short", s.hideShortTracks)
+            .putString("pref_default_speed", s.defaultSpeedMode.name)
+            .putStringSet("pref_excluded_folders", s.excludedFolders)
+            .putString("pref_tab_order", s.libraryTabOrder.joinToString(","))
+            .putStringSet("pref_hidden_tabs", s.hiddenLibraryTabs)
+            .apply()
+    }
+
+    // --- Play Stats ---
+    fun recordPlay(path: String) {
+        val recents = loadRecentPaths().toMutableList()
+        recents.remove(path)
+        recents.add(0, path)
+        prefs.edit().putString("recent_paths_json", JSONArray(recents.take(30)).toString()).apply()
+
+        val counts = loadPlayCounts().toMutableMap()
+        counts[path] = (counts[path] ?: 0) + 1
+        val obj = JSONObject()
+        counts.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("play_counts_json", obj.toString()).apply()
+    }
+
+    fun loadRecentPaths(): List<String> {
+        val raw = prefs.getString("recent_paths_json", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            List(arr.length()) { arr.getString(it) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun loadPlayCounts(): Map<String, Int> {
+        val raw = prefs.getString("play_counts_json", "{}") ?: "{}"
+        return try {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, obj.optInt(k, 0))
+                }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun resetPlayStats() {
+        prefs.edit().remove("recent_paths_json").remove("play_counts_json").apply()
+    }
+
+    // --- Lyrics ---
+    fun loadLyricsFor(trackPath: String): String {
+        val saved = prefs.getString("lyrics_${trackPath.hashCode()}", null)
+        if (!saved.isNullOrBlank()) return saved
+        val file = File(trackPath)
+        val dir = file.parentFile ?: return ""
+        val base = file.nameWithoutExtension
+        for (ext in listOf("lrc", "txt")) {
+            val sidecar = File(dir, "$base.$ext")
+            if (sidecar.exists()) {
+                return try { sidecar.readText() } catch (_: Exception) { "" }
+            }
+        }
+        return ""
+    }
+
+    fun saveLyricsFor(trackPath: String, lyrics: String) {
+        prefs.edit().putString("lyrics_${trackPath.hashCode()}", lyrics.trim()).apply()
+    }
+
+    // --- Likes & Playlists ---
+    fun getLikedPaths(): Set<String> = prefs.getStringSet("liked_paths", emptySet())?.toSet() ?: emptySet()
+
+    fun toggleLiked(path: String): Set<String> {
+        val updated = getLikedPaths().toMutableSet()
+        if (!updated.add(path)) updated.remove(path)
+        prefs.edit().putStringSet("liked_paths", updated).apply()
+        return updated
+    }
+
+    fun loadPlaylists(): List<UserPlaylist> {
+        val raw = prefs.getString("playlists_json", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val pathArr = obj.optJSONArray("trackPaths") ?: JSONArray()
+                    val paths = List(pathArr.length()) { idx -> pathArr.getString(idx) }
+                    add(
+                        UserPlaylist(
+                            id = obj.getString("id"),
+                            name = obj.getString("name"),
+                            trackPaths = paths,
+                            createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }.sortedByDescending { it.createdAt }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun savePlaylists(playlists: List<UserPlaylist>) {
+        val arr = JSONArray()
+        playlists.forEach { pl ->
+            val obj = JSONObject()
+                .put("id", pl.id)
+                .put("name", pl.name)
+                .put("createdAt", pl.createdAt)
+                .put("trackPaths", JSONArray(pl.trackPaths))
+            arr.put(obj)
+        }
+        prefs.edit().putString("playlists_json", arr.toString()).apply()
+    }
+
+    fun createPlaylist(name: String): List<UserPlaylist> {
+        val list = loadPlaylists().toMutableList()
+        list.add(0, UserPlaylist(id = UUID.randomUUID().toString(), name = name.trim()))
+        savePlaylists(list)
+        return list
+    }
+
+    // --- Download History ---
+    fun loadDownloadHistory(): List<DownloadJob> {
+        val raw = prefs.getString("download_history_json", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val savedStatus = obj.optString("status", "error")
+                    val normalizedStatus = if (savedStatus == "downloading" || savedStatus == "queued") "error" else savedStatus
+                    val normalizedError = if (savedStatus == "downloading" || savedStatus == "queued") {
+                        "Interrupted when app closed — tap Retry"
+                    } else obj.optString("error").ifBlank { null }
+                    add(
+                        DownloadJob(
+                            id = obj.getString("id"),
+                            url = obj.getString("url"),
+                            label = obj.optString("label", "Download"),
+                            status = normalizedStatus,
+                            progress = if (normalizedStatus == "completed") 100f else obj.optDouble("progress", 0.0).toFloat(),
+                            detail = obj.optString("detail", ""),
+                            error = normalizedError,
+                            createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }.sortedByDescending { it.createdAt }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveDownloadHistory(jobs: List<DownloadJob>) {
+        val arr = JSONArray()
+        jobs.take(100).forEach { j ->
+            val obj = JSONObject()
+                .put("id", j.id)
+                .put("url", j.url)
+                .put("label", j.label)
+                .put("status", j.status)
+                .put("progress", j.progress.toDouble())
+                .put("detail", j.detail)
+                .put("error", j.error ?: "")
+                .put("createdAt", j.createdAt)
+            arr.put(obj)
+        }
+        prefs.edit().putString("download_history_json", arr.toString()).apply()
+    }
+
+    fun saveLastPlayed(title: String, artist: String, isPlaying: Boolean) {
+        prefs.edit()
+            .putString("widget_title", title)
+            .putString("widget_artist", artist)
+            .putBoolean("widget_playing", isPlaying)
+            .apply()
+    }
+
+    fun getLastPlayed(): Triple<String, String, Boolean> {
+        return Triple(
+            prefs.getString("widget_title", "PulsePlay Studio") ?: "PulsePlay Studio",
+            prefs.getString("widget_artist", "Tap to open library") ?: "Tap to open library",
+            prefs.getBoolean("widget_playing", false)
+        )
+    }
+
+    private fun parseName(raw: String): Pair<String, String> {
+        val cleaned = raw.replace(Regex("^\\d{1,3}\\s*[-._]\\s*"), "").trim()
+        val parts = cleaned.split(Regex("\\s+[-–]\\s+"))
+        return if (parts.size >= 2) {
+            parts[0].trim() to parts.drop(1).joinToString(" - ").trim()
+        } else {
+            "PulsePlay Local" to cleaned.ifEmpty { "Untitled" }
+        }
+    }
+}

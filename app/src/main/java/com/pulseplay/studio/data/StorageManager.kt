@@ -406,6 +406,8 @@ class StorageManager(context: Context) {
             downloadThumbnails = prefs.getBoolean("pref_dl_thumbs", true),
             fastAndroidClient = prefs.getBoolean("pref_fast_android", true),
             hideShortTracks = prefs.getBoolean("pref_hide_short", false),
+            creatorAlertsEnabled = prefs.getBoolean("pref_creator_alerts", true),
+            dailyPicksAlertsEnabled = prefs.getBoolean("pref_daily_alerts", true),
             defaultSpeedMode = speed,
             excludedFolders = prefs.getStringSet("pref_excluded_folders", emptySet())?.toSet() ?: emptySet(),
             libraryTabOrder = tabOrder,
@@ -424,6 +426,8 @@ class StorageManager(context: Context) {
             .putBoolean("pref_dl_thumbs", s.downloadThumbnails)
             .putBoolean("pref_fast_android", s.fastAndroidClient)
             .putBoolean("pref_hide_short", s.hideShortTracks)
+            .putBoolean("pref_creator_alerts", s.creatorAlertsEnabled)
+            .putBoolean("pref_daily_alerts", s.dailyPicksAlertsEnabled)
             .putString("pref_default_speed", s.defaultSpeedMode.name)
             .putStringSet("pref_excluded_folders", s.excludedFolders)
             .putString("pref_tab_order", s.libraryTabOrder.joinToString(","))
@@ -534,6 +538,24 @@ class StorageManager(context: Context) {
 
     fun saveLastPlayed(title: String, artist: String, isPlaying: Boolean) {
         prefs.edit().putString("widget_title", title).putString("widget_artist", artist).putBoolean("widget_playing", isPlaying).apply()
+    }
+
+    fun loadFollowedCreators(): List<com.pulseplay.studio.notifications.FollowedCreator> = try {
+        val arr = JSONArray(prefs.getString("followed_creators_json", "[]") ?: "[]")
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(com.pulseplay.studio.notifications.FollowedCreator(o.getString("name"), o.getString("channelId"), o.optString("lastVideoId", "")))
+            }
+        }
+    } catch (_: Exception) { emptyList() }
+
+    fun saveFollowedCreators(creators: List<com.pulseplay.studio.notifications.FollowedCreator>) {
+        val arr = JSONArray()
+        creators.forEach { c ->
+            arr.put(JSONObject().put("name", c.name).put("channelId", c.channelId).put("lastVideoId", c.lastVideoId))
+        }
+        prefs.edit().putString("followed_creators_json", arr.toString()).apply()
     }
 
     fun getLastPlayed(): Triple<String, String, Boolean> = Triple(

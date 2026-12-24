@@ -109,6 +109,7 @@ class MainActivity : ComponentActivity() {
 private enum class AppTab(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Default.Home),
     LIBRARY("Library", Icons.Default.LibraryMusic),
+    ASSISTANT("Manager", Icons.Default.AutoAwesome),
     DOWNLOAD("Download", Icons.Default.Download),
     SETTINGS("Settings", Icons.Default.Settings)
 }
@@ -209,10 +210,17 @@ fun PulsePlayStudioApp(
     var librarySubTab by remember { mutableStateOf(LibrarySubTab.ALL_MUSIC) }
     var showFullPlayer by remember { mutableStateOf(false) }
     var showThemeConfigurator by remember { mutableStateOf(false) }
+    var showYouTubeLogin by remember { mutableStateOf(false) }
+    var showNotificationsDialog by remember { mutableStateOf(false) }
+    var prefillDownloadUrl by remember { mutableStateOf("") }
     var playlistPickerTrack by remember { mutableStateOf<LocalTrack?>(null) }
     var deleteConfirmTrack by remember { mutableStateOf<LocalTrack?>(null) }
 
     val settings by vm.settings.collectAsState()
+    val dailyPicks by vm.dailyPicks.collectAsState()
+    val assistantMessages by vm.assistantMessages.collectAsState()
+    val followedCreators by vm.followedCreators.collectAsState()
+    val creatorUploads by vm.creatorUploads.collectAsState()
     val tracks by vm.tracks.collectAsState()
     val trashFiles by vm.trashFiles.collectAsState()
     val allFolders by vm.allFolders.collectAsState()
@@ -294,6 +302,14 @@ fun PulsePlayStudioApp(
     val cookiesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { vm.importCookiesUri(it) } }
+
+    if (showYouTubeLogin) {
+        YouTubeLoginScreen(
+            onSaveCookies = { yt, g -> vm.saveWebViewCookies(yt, g) },
+            onClose = { showYouTubeLogin = false }
+        )
+        return
+    }
 
     if (showThemeConfigurator) {
         BackHandler { showThemeConfigurator = false }
@@ -442,11 +458,23 @@ fun PulsePlayStudioApp(
                         onDelete = { deleteConfirmTrack = it },
                         onImportFile = { importLauncher.launch(arrayOf("audio/*")) }
                     )
+                    AppTab.ASSISTANT -> AssistantScreen(
+                        dailyPicks = dailyPicks,
+                        messages = assistantMessages,
+                        onAsk = { vm.askAssistant(it) },
+                        onAutoSortGenre = { vm.autoCreateGenrePlaylists() },
+                        onAutoSortArtist = { vm.autoCreateArtistPlaylists() },
+                        onPlayTrack = { t, list -> vm.playTrack(t, list) },
+                        onAddToQueue = { vm.addToQueue(it) }
+                    )
                     AppTab.DOWNLOAD -> DownloadScreen(
                         jobs = jobs,
                         settings = settings,
-                        initialUrl = initialUrl,
-                        onConsumeUrl = onConsumeUrl,
+                        initialUrl = prefillDownloadUrl.ifBlank { initialUrl },
+                        onConsumeUrl = {
+                            prefillDownloadUrl = ""
+                            onConsumeUrl()
+                        },
                         onStartDownload = { url, mode, aFmt, vQ, includePl ->
                             vm.startDownload(url, mode, aFmt, vQ, includePl)
                         },
@@ -471,6 +499,9 @@ fun PulsePlayStudioApp(
                         onDeleteDuplicate = { vm.deleteTrackPermanently(it) },
                         onTrashDuplicate = { vm.deleteTrack(it) },
                         onCheckForUpdates = { vm.checkForAppUpdate(silent = false) },
+                        onOpenYouTubeLogin = { showYouTubeLogin = true },
+                        onOpenNotifications = { showNotificationsDialog = true },
+                        followedCount = followedCreators.size,
                         onImportCookies = { cookiesLauncher.launch(arrayOf("text/plain", "*/*")) },
                         hasCookies = vm.hasCookies(),
                         onClearCookies = { vm.clearCookies() },
@@ -511,6 +542,24 @@ fun PulsePlayStudioApp(
                     deleteConfirmTrack = null
                 }) { Text("Delete from Phone", color = Color(0xFFF87171), fontWeight = FontWeight.Bold) }
             }
+        )
+    }
+
+    if (showNotificationsDialog) {
+        NotificationsDialog(
+            settings = settings,
+            creators = followedCreators,
+            uploads = creatorUploads,
+            onToggleCreatorAlerts = { c -> vm.updateSettings { it.copy(creatorAlertsEnabled = c) } },
+            onToggleDailyAlerts = { d -> vm.updateSettings { it.copy(dailyPicksAlertsEnabled = d) } },
+            onFollowCreator = { vm.followCreator(it) },
+            onUnfollowCreator = { vm.unfollowCreator(it) },
+            onCheckNow = { vm.checkCreatorUpdates(showToast = true) },
+            onDownloadUpload = { url ->
+                prefillDownloadUrl = url
+                currentTab = AppTab.DOWNLOAD
+            },
+            onDismiss = { showNotificationsDialog = false }
         )
     }
 
@@ -712,6 +761,9 @@ private fun SettingsMenuScreen(
     onDeleteDuplicate: (LocalTrack) -> Unit,
     onTrashDuplicate: (LocalTrack) -> Unit,
     onCheckForUpdates: () -> Unit,
+    onOpenYouTubeLogin: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    followedCount: Int,
     onImportCookies: () -> Unit,
     hasCookies: Boolean,
     onClearCookies: () -> Unit,
@@ -838,9 +890,23 @@ private fun SettingsMenuScreen(
         item { SettingsRow(Icons.Default.CloudDownload, "Check for app updates", "Download & install new PulsePlay versions directly inside the app") { onCheckForUpdates() } }
         item {
             SettingsRow(
+                Icons.Default.NotificationsActive,
+                "Notification settings & Followed artists",
+                if (followedCount == 0) "Follow YouTube creators for new upload alerts & daily picks" else "Following $followedCount creator(s) · tap to manage or check now"
+            ) { onOpenNotifications() }
+        }
+        item {
+            SettingsRow(
+                Icons.Default.AccountCircle,
+                if (hasCookies) "YouTube account connected (tap to update)" else "Sign in to YouTube",
+                if (hasCookies) "Logged in — downloads use your YouTube session" else "Log in inside the app to bypass stubborn HTTP 403 errors"
+            ) { onOpenYouTubeLogin() }
+        }
+        item {
+            SettingsRow(
                 Icons.Default.Key,
-                if (hasCookies) "YouTube cookies loaded (tap to replace)" else "Import YouTube cookies.txt (optional)",
-                if (hasCookies) "Active — helps bypass stubborn HTTP 403 errors" else "Optional fallback if YouTube blocks anonymous downloads"
+                if (hasCookies) "Replace cookies.txt manually" else "Import YouTube cookies.txt (optional)",
+                "Alternative manual cookie import for advanced use"
             ) { onImportCookies() }
         }
         if (hasCookies) {
@@ -851,7 +917,7 @@ private fun SettingsMenuScreen(
         item { SettingsRow(Icons.Default.RestartAlt, "Reset listening stats", "Clear Last Played & Most Listened counts") { onResetStats() } }
         item {
             Text(
-                "App version 4.5",
+                "App version 5.0",
                 fontSize = 12.sp,
                 color = TextMuted,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),

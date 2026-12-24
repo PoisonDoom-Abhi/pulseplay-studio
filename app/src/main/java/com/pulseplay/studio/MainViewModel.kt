@@ -15,9 +15,15 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.pulseplay.studio.assistant.AssistantMessage
+import com.pulseplay.studio.assistant.DailyPick
+import com.pulseplay.studio.assistant.MusicAssistant
 import com.pulseplay.studio.data.*
 import com.pulseplay.studio.downloader.DownloadService
 import com.pulseplay.studio.downloader.MediaDownloader
+import com.pulseplay.studio.notifications.CreatorNotifier
+import com.pulseplay.studio.notifications.CreatorUpload
+import com.pulseplay.studio.notifications.FollowedCreator
 import com.pulseplay.studio.player.PlaybackService
 import com.pulseplay.studio.player.PulsePlayWidgetProvider
 import com.pulseplay.studio.updater.AppUpdateInfo
@@ -113,6 +119,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _pendingDeleteRequest = MutableStateFlow<Pair<LocalTrack, android.content.IntentSender>?>(null)
     val pendingDeleteRequest: StateFlow<Pair<LocalTrack, android.content.IntentSender>?> = _pendingDeleteRequest.asStateFlow()
 
+    private val _assistantMessages = MutableStateFlow<List<AssistantMessage>>(
+        listOf(
+            AssistantMessage(
+                id = "welcome",
+                fromAssistant = true,
+                text = "Hi! I'm your PulsePlay Manager. Ask me to sort songs by genre/artist, recommend daily picks, check stats, or find tracks in your library!"
+            )
+        )
+    )
+    val assistantMessages: StateFlow<List<AssistantMessage>> = _assistantMessages.asStateFlow()
+
+    private val _dailyPicks = MutableStateFlow<List<DailyPick>>(emptyList())
+    val dailyPicks: StateFlow<List<DailyPick>> = _dailyPicks.asStateFlow()
+
+    private val _followedCreators = MutableStateFlow<List<FollowedCreator>>(emptyList())
+    val followedCreators: StateFlow<List<FollowedCreator>> = _followedCreators.asStateFlow()
+
+    private val _creatorUploads = MutableStateFlow<List<CreatorUpload>>(emptyList())
+    val creatorUploads: StateFlow<List<CreatorUpload>> = _creatorUploads.asStateFlow()
+
     init {
         val savedHistory = storage.loadDownloadHistory()
         DownloadService.seedHistory(savedHistory)
@@ -125,9 +151,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _playCounts.value = storage.loadPlayCounts()
         _trashFiles.value = storage.scanTrash()
         _allFolders.value = storage.scanAllFolders()
+        _followedCreators.value = storage.loadFollowedCreators()
+        _dailyPicks.value = MusicAssistant.generateDailyPicks(_tracks.value, _likedPaths.value, _playCounts.value)
         refreshLibrary(showToast = false)
         connectPlayer(app)
         startProgressLoop()
+
+        if (_settings.value.creatorAlertsEnabled && _followedCreators.value.isNotEmpty()) {
+            checkCreatorUpdates(showToast = false)
+        }
 
         viewModelScope.launch {
             DownloadService.jobsFlow.collect { list ->
@@ -215,6 +247,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _likedPaths.value = storage.getLikedPaths()
             _recentPaths.value = storage.loadRecentPaths()
             _playCounts.value = storage.loadPlayCounts()
+            _dailyPicks.value = MusicAssistant.generateDailyPicks(scanned, _likedPaths.value, _playCounts.value)
             if (showToast) {
                 _statusMessage.value = "Scanned storage · ${scanned.size} items found"
             }
@@ -601,7 +634,155 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun clearCookies() {
         val f = File(getApplication<Application>().filesDir, "yt_cookies.txt")
         if (f.exists()) f.delete()
-        _statusMessage.value = "Cookies cleared"
+        _statusMessage.value = "YouTube login cleared"
+    }
+
+    fun saveWebViewCookies(youtubeCookies: String?, googleCookies: String?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+                fun appendCookies(domain: String, header: String?) {
+                    if (header.isNullOrBlank()) return
+                    header.split(";").forEach { part ->
+                        val kv = part.trim().split("=", limit = 2)
+                        if (kv.size == 2 && kv[0].isNotBlank()) {
+                            sb.append(domain).append("\tTRUE\t/\tTRUE\t0\t")
+                                .append(kv[0].trim()).append("\t")
+                                .append(kv[1].trim()).append("\n")
+                        }
+                    }
+                }
+                appendCookies(".youtube.com", youtubeCookies)
+                appendCookies(".google.com", googleCookies)
+                val dest = File(getApplication<Application>().filesDir, "yt_cookies.txt")
+                dest.writeText(sb.toString())
+                _statusMessage.value = "YouTube login saved! Downloads will now use your session."
+            } catch (e: Exception) {
+                _statusMessage.value = "Could not save login: ${e.message}"
+            }
+        }
+    }
+
+    // --- Intelligent Music Assistant ---
+    fun askAssistant(prompt: String) {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return
+        val userMsg = AssistantMessage(id = "u_${System.currentTimeMillis()}", fromAssistant = false, text = trimmed)
+        val reply = MusicAssistant.replyToPrompt(
+            prompt = trimmed,
+            tracks = _tracks.value,
+            likedPaths = _likedPaths.value,
+            playCounts = _playCounts.value,
+            duplicateCount = _duplicates.value.size
+        )
+        _assistantMessages.value = _assistantMessages.value + userMsg + reply
+    }
+
+    fun autoCreateGenrePlaylists() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val groups = MusicAssistant.groupByGenre(_tracks.value)
+            val current = storage.loadPlaylists().toMutableList()
+            var createdCount = 0
+            groups.forEach { (genre, list) ->
+                if (list.isEmpty()) return@forEach
+                val name = "Genre · $genre"
+                val existingIdx = current.indexOfFirst { it.name == name }
+                if (existingIdx >= 0) {
+                    current[existingIdx] = current[existingIdx].copy(trackPaths = list.map { it.path })
+                } else {
+                    current.add(0, UserPlaylist(id = java.util.UUID.randomUUID().toString(), name = name, trackPaths = list.map { it.path }))
+                    createdCount++
+                }
+            }
+            storage.savePlaylists(current)
+            _playlists.value = current
+            _statusMessage.value = "Organized ${groups.size} genre playlist(s) ($createdCount new)!"
+        }
+    }
+
+    fun autoCreateArtistPlaylists() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val groups = MusicAssistant.groupByArtist(_tracks.value).filter { it.value.size >= 2 || it.key != "Device Audio" }
+            val current = storage.loadPlaylists().toMutableList()
+            var createdCount = 0
+            groups.forEach { (artist, list) ->
+                if (list.isEmpty()) return@forEach
+                val name = "Artist · $artist"
+                val existingIdx = current.indexOfFirst { it.name == name }
+                if (existingIdx >= 0) {
+                    current[existingIdx] = current[existingIdx].copy(trackPaths = list.map { it.path })
+                } else {
+                    current.add(0, UserPlaylist(id = java.util.UUID.randomUUID().toString(), name = name, trackPaths = list.map { it.path }))
+                    createdCount++
+                }
+            }
+            storage.savePlaylists(current)
+            _playlists.value = current
+            _statusMessage.value = "Organized ${groups.size} artist playlist(s) ($createdCount new)!"
+        }
+    }
+
+    // --- Creator / Artist Update Notifications ---
+    fun followCreator(input: String) {
+        if (input.isBlank()) return
+        _statusMessage.value = "Looking up creator..."
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = CreatorNotifier.resolveChannel(input)
+            if (resolved == null) {
+                _statusMessage.value = "Could not find channel — paste a YouTube channel URL or @handle"
+                return@launch
+            }
+            val current = storage.loadFollowedCreators().toMutableList()
+            if (current.any { it.channelId == resolved.channelId }) {
+                _statusMessage.value = "Already following ${resolved.name}"
+                return@launch
+            }
+            val latest = CreatorNotifier.fetchLatestUpload(resolved)
+            val saved = resolved.copy(lastVideoId = latest?.videoId ?: "")
+            current.add(0, saved)
+            storage.saveFollowedCreators(current)
+            _followedCreators.value = current
+            if (latest != null) _creatorUploads.value = listOf(latest) + _creatorUploads.value
+            _statusMessage.value = "Now following ${resolved.name}!"
+        }
+    }
+
+    fun unfollowCreator(channelId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = _followedCreators.value.filterNot { it.channelId == channelId }
+            storage.saveFollowedCreators(updated)
+            _followedCreators.value = updated
+        }
+    }
+
+    fun checkCreatorUpdates(showToast: Boolean = true) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val creators = storage.loadFollowedCreators().toMutableList()
+            val uploads = mutableListOf<CreatorUpload>()
+            var newCount = 0
+            val ctx = getApplication<Application>()
+
+            for (i in creators.indices) {
+                val c = creators[i]
+                val latest = CreatorNotifier.fetchLatestUpload(c) ?: continue
+                uploads.add(latest)
+                if (c.lastVideoId.isNotBlank() && latest.videoId != c.lastVideoId) {
+                    newCount++
+                    if (_settings.value.creatorAlertsEnabled) {
+                        CreatorNotifier.showUploadNotification(ctx, latest)
+                    }
+                    creators[i] = c.copy(lastVideoId = latest.videoId)
+                } else if (c.lastVideoId.isBlank()) {
+                    creators[i] = c.copy(lastVideoId = latest.videoId)
+                }
+            }
+            storage.saveFollowedCreators(creators)
+            _followedCreators.value = creators
+            _creatorUploads.value = uploads
+            if (showToast) {
+                _statusMessage.value = if (newCount > 0) "$newCount new upload(s) found!" else "All followed creators checked — up to date."
+            }
+        }
     }
 
     fun toggleTrackInPlaylist(playlistId: String, trackPath: String) {

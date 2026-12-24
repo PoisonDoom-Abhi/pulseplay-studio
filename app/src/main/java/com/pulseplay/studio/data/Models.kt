@@ -108,6 +108,8 @@ data class AppSettings(
     val downloadThumbnails: Boolean = true,
     val fastAndroidClient: Boolean = true,
     val hideShortTracks: Boolean = false,
+    val creatorAlertsEnabled: Boolean = true,
+    val dailyPicksAlertsEnabled: Boolean = true,
     val defaultSpeedMode: SpeedMode = SpeedMode.NORMAL,
     val excludedFolders: Set<String> = emptySet(),
     val libraryTabOrder: List<String> = LibrarySubTab.entries.map { it.id },

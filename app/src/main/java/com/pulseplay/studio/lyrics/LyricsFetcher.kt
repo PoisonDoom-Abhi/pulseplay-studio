@@ -100,21 +100,39 @@ object LyricsFetcher {
         }
     }
 
+    private fun isMostlyLatin(text: String): Boolean {
+        val letters = text.filter { it.isLetter() }
+        if (letters.isEmpty()) return false
+        val latin = letters.count { it in 'a'..'z' || it in 'A'..'Z' || it in 'À'..'ÿ' }
+        return latin.toFloat() / letters.length.toFloat() >= 0.78f
+    }
+
+    private fun preferMatchingLanguage(candidate: String, wantLatin: Boolean): Boolean {
+        return !wantLatin || isMostlyLatin(candidate)
+    }
+
     private fun tryLrclibSearch(query: String): String? {
         return try {
+            val wantLatin = isMostlyLatin(query)
             val q = URLEncoder.encode(query, "UTF-8")
             val body = httpGet("https://lrclib.net/api/search?q=$q") ?: return null
             val arr = JSONArray(body)
             var plainFallback: String? = null
-            for (i in 0 until arr.length().coerceAtMost(6)) {
+            var foreignFallback: String? = null
+            for (i in 0 until arr.length().coerceAtMost(10)) {
                 val item = arr.getJSONObject(i)
                 val synced = item.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-                if (synced != null) return synced
-                if (plainFallback == null) {
-                    plainFallback = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+                val plain = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+                if (synced != null) {
+                    if (preferMatchingLanguage(synced, wantLatin)) return synced
+                    if (foreignFallback == null) foreignFallback = synced
+                }
+                if (plain != null) {
+                    if (preferMatchingLanguage(plain, wantLatin) && plainFallback == null) plainFallback = plain
+                    if (foreignFallback == null) foreignFallback = plain
                 }
             }
-            plainFallback
+            plainFallback ?: foreignFallback
         } catch (_: Exception) {
             null
         }
